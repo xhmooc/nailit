@@ -5,8 +5,65 @@
  */
 const http = require('http');
 const os = require('os');
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 const QRCode = require('qrcode');
+
+/* 局域网页面用到的静态资源：统一挂在 /assets/ 下，由本服务直接读 src/renderer 里的文件。 */
+const RENDERER_DIR = path.join(__dirname, '../renderer');
+const ASSET_TYPES = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.svg': 'image/svg+xml',
+};
+
+/* katex 目录只放这些固定文件和字体；其余路径一律 404。 */
+const KATEX_FIXED = new Set(['katex.min.css', 'katex.min.js']);
+const KATEX_FONT_RE = /^KaTeX_(?:AMS|Caligraphic|Fraktur|Main|Math|SansSerif|Script|Typewriter)-(?:Regular|Bold|BoldItalic|Italic)\.(?:woff2|woff|ttf)$/;
+const KATEX_SIZE_RE = /^KaTeX_Size[1-4]-Regular\.(?:woff2|woff|ttf)$/;
+
+function serveAsset(req, res, url) {
+  /* 只允许白名单内的路径段，杜绝 .. 穿越；文件名只收字母数字和 ._-。 */
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (parts[0] !== 'assets') return false;
+  let file = null;
+  if (parts[1] === 'answer-render.css' && parts.length === 2) {
+    file = path.join(RENDERER_DIR, 'answer-render.css');
+  } else if (parts[1] === 'answer-render.js' && parts.length === 2) {
+    file = path.join(RENDERER_DIR, 'answer-render.js');
+  } else if (parts[1] === 'katex') {
+    /* 固定文件 + 字体文件名正则白名单，杜绝目录内任意文件被读取。 */
+    const rest = parts.slice(2);
+    if (rest.length === 1 && KATEX_FIXED.has(rest[0])) {
+      file = path.join(RENDERER_DIR, 'vendor', 'katex', rest[0]);
+    } else if (rest.length === 2 && rest[0] === 'fonts'
+      && (KATEX_FONT_RE.test(rest[1]) || KATEX_SIZE_RE.test(rest[1]))) {
+      file = path.join(RENDERER_DIR, 'vendor', 'katex', 'fonts', rest[1]);
+    }
+  } else if (parts[1] === 'highlight' && parts.length === 3 && /^[A-Za-z0-9._-]+$/.test(parts[2])) {
+    file = path.join(RENDERER_DIR, 'vendor', 'highlight', parts[2]);
+  }
+  if (!file) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('not found');
+    return true;
+  }
+  let data = null;
+  try { data = fs.readFileSync(file); } catch (err) { data = null; }
+  if (!data) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('not found');
+    return true;
+  }
+  const type = ASSET_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
+  res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'max-age=86400' });
+  res.end(data);
+  return true;
+}
 
 let server = null;
 let token = '';
@@ -71,7 +128,7 @@ function pageHtml() {
   }
   .label { font-size: 10.5px; color: #7f8899; letter-spacing: .4px; margin-bottom: 8px; }
   .answer {
-    font-size: 16px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
+    font-size: 16px; line-height: 1.65; white-space: normal; word-break: break-word;
     color: #f3f4f6;
   }
   .answer:empty::before { content: "等待电脑端截图…"; color: #6b7280; }
@@ -94,6 +151,8 @@ function pageHtml() {
   .capture.danger:active { background: #f87171; }
   .tip { margin-top: 14px; font-size: 11px; line-height: 1.6; color: #6b7280; }
 </style>
+<link rel="stylesheet" href="/assets/katex/katex.min.css" />
+<link rel="stylesheet" href="/assets/answer-render.css" />
 </head>
 <body>
   <div class="head">
@@ -103,7 +162,7 @@ function pageHtml() {
   </div>
   <div class="card">
     <div class="label">答案</div>
-    <div class="answer" id="answer"></div>
+    <div class="answer answer-render" id="answer"></div>
     <details>
       <summary>查看识别到的题目</summary>
       <div class="ocr" id="ocr"></div>
@@ -117,16 +176,28 @@ function pageHtml() {
     <button id="reload" type="button">重新连接</button>
   </div>
   <div class="tip">这个页面只在本机局域网内可访问，关闭电脑端应用后立即失效。答案仅供个人参考，请遵守考试规则。</div>
+<script src="/assets/katex/katex.min.js"></script>
+<script src="/assets/highlight/highlight.min.js"></script>
+<script src="/assets/answer-render.js"></script>
 <script>
   const answerEl = document.getElementById('answer');
   const ocrEl = document.getElementById('ocr');
   const dot = document.getElementById('dot');
   const statusEl = document.getElementById('status');
   let source = null;
+  /* 复制要用答案原文，不能取渲染后 innerHTML 拼出来的文本。 */
+  let rawAnswer = '';
 
   function render(data) {
     if (!data) return;
-    answerEl.textContent = data.answer || '';
+    rawAnswer = String(data.answer || '');
+    if (rawAnswer.trim() && window.AnswerRender) {
+      answerEl.innerHTML = window.AnswerRender.renderToHtml(rawAnswer, { variant: 'written' });
+      answerEl.style.whiteSpace = '';
+    } else {
+      answerEl.textContent = rawAnswer;
+      answerEl.style.whiteSpace = rawAnswer.trim() ? '' : 'pre-wrap';
+    }
     ocrEl.textContent = data.text || '';
   }
 
@@ -143,7 +214,7 @@ function pageHtml() {
   }
 
   document.getElementById('copy').addEventListener('click', async () => {
-    const text = answerEl.textContent || '';
+    const text = rawAnswer || '';
     if (!text) return;
     try { await navigator.clipboard.writeText(text); statusEl.textContent = '已复制'; }
     catch (err) {
@@ -217,6 +288,12 @@ async function start() {
   token = crypto.randomBytes(12).toString('hex');
   server = http.createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://localhost');
+    /* 静态资源不做 token 校验：里面只有渲染库和样式，不含题目/答案数据；
+     * 且 KaTeX CSS 内部用相对路径加载字体，无法逐请求携带 token。 */
+    if (url.pathname === '/assets' || url.pathname.startsWith('/assets/')) {
+      serveAsset(req, res, url);
+      return;
+    }
     if (url.searchParams.get('t') !== token) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('forbidden');

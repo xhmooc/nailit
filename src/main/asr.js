@@ -385,9 +385,10 @@ async function transcribeOwn(wav) {
 }
 
 /* 官方云端识别走登录转发：有 Opus 就传 Opus（24kbps，带宽只有 WAV 的十分之一），没有就退回 WAV。 */
-async function transcribeRelay(wav, opus) {
+async function transcribeRelay(wav, opus, options) {
   const plain = auth.token();
   if (!plain) throw new Error('云端识别需要先登录账号');
+  const durationMs = Math.max(0, Math.round(Number(options && options.durationMs) || 0));
 
   // 先看服务端开关：未开放就不发请求，直接让上层走本机。
   const conf = await cloud.asrConfig();
@@ -417,6 +418,7 @@ async function transcribeRelay(wav, opus) {
           format,
           language: settings.language || 'auto',
           hotwords: hotwordWords(),
+          ...(durationMs > 0 ? { duration_ms: durationMs } : {}),
         }),
         signal: AbortSignal.timeout(conf.timeout_ms),
       });
@@ -460,8 +462,9 @@ async function transcribe(input) {
   const settings = config.load().asr;
   const wav = toBuffer(input && input.wav ? input.wav : input);
   const opus = toBuffer(input && input.opus ? input.opus : null);
-  /* 界面需要知道这一段实际是谁识别的：本地失败静默切云端要明确告知，
-   * 所以带上 route；不带 with_route 的旧调用仍然返回纯文本。 */
+  const allowCloudFallback = Boolean(input && typeof input === 'object' && input.allow_cloud_fallback);
+  const durationMs = Math.max(0, Math.round(Number(input && typeof input === 'object' && input.duration_ms) || 0));
+  /* 界面需要知道这一段实际是谁识别的，所以带上 route；不带 with_route 的旧调用仍然返回纯文本。 */
   const withRoute = Boolean(input && typeof input === 'object' && input.with_route);
   const done = (text, route) => (withRoute ? { text, route } : text);
   if (!wav || wav.byteLength < 800) return done('', '');
@@ -481,7 +484,7 @@ async function transcribe(input) {
       throw new Error('云端识别暂未开放，请到设置 → 语音识别 选择本机识别');
     }
     try {
-      const text = await transcribeRelay(wav, opus);
+      const text = await transcribeRelay(wav, opus, { durationMs });
       lastError = '';
       return done(text, 'cloud');
     } catch (err) {
@@ -500,48 +503,52 @@ async function transcribe(input) {
     }
   }
 
-  // 本地优先：失败进入冷却，冷却期内直接走云端，避免每段都等本地超时。
-  if (Date.now() >= cloudUntil && available()) {
-    try {
-      const text = await transcribeLlama(wav);
-      localFailures = 0;
-      return done(text, 'local');
-    } catch (err) {
-      localFailures += 1;
-      lastError = err.message;
-      log(`本地识别失败（第 ${localFailures} 次）：${err.message}`);
-      if (localFailures >= LOCAL_FAIL_LIMIT) {
-        cloudUntil = Date.now() + CLOUD_COOLDOWN_MS;
-        log('本地连续失败，5 分钟内改用云端识别');
+  /* 本地优先：不再静默切云端。本机失败先重试一次；仍失败时只有用户显式允许
+   * （allow_cloud_fallback=true，由界面确认后传入）才走云端，否则抛错让用户决定。 */
+  let localError = null;
+  if (available()) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const text = await transcribeLlama(wav);
+        localFailures = 0;
+        lastError = '';
+        return done(text, 'local');
+      } catch (err) {
+        localError = err;
+        lastError = err.message;
+        localFailures += 1;
+        log(`本地识别失败（第 ${attempt + 1} 次）：${err.message}`);
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 300));
       }
     }
   }
 
-  // 刚确认过云端没开：本机也没起来时直接报清楚，不再白等一次往返。
-  if (Date.now() < cloudUnsupportedUntil) {
-    throw new Error(lastError || '识别暂时不可用，请到设置 → 语音识别 里检查');
-  }
-
-  /* 本地不可用又没登录：不要把「云端识别需要先登录」当成用户当前的问题，
-   * 先说明本地失败，再提示登录后可用云端兜底。 */
-  if (!auth.token()) {
-    throw new Error(lastError
-      ? `${lastError}；登录后可在本地引擎不可用时临时改用云端识别`
-      : '本地识别不可用；登录后可临时改用云端识别');
-  }
-
-  try {
-    const text = await transcribeRelay(wav, opus);
-    lastError = '';
-    return done(text, 'cloud-fallback');
-  } catch (err) {
-    if (err.status === 401 || err.status === 402) throw err;
-    if (err.unsupported) {
-      throw new Error(lastError ? `${lastError}；云端识别也不可用，请到设置里检查识别方式` : '识别暂时不可用，请到设置 → 语音识别 里检查');
+  const cloudReady = Boolean(auth.token()) && Date.now() >= cloudUnsupportedUntil;
+  const baseError = localError
+    ? `本机识别失败：${localError.message}`
+    : '本机识别未就绪：请先在设置里下载识别模型';
+  if (cloudReady && allowCloudFallback) {
+    try {
+      const text = await transcribeRelay(wav, opus, { durationMs });
+      lastError = '';
+      return done(text, 'cloud-fallback');
+    } catch (err) {
+      if (err.status === 401 || err.status === 402) throw err;
+      if (err.unsupported) {
+        throw new Error(`${baseError}；云端识别也不可用，请到设置里检查识别方式`);
+      }
+      throw new Error(`${baseError}；云端识别失败：${err.message}`);
     }
-    lastError = lastError ? `${lastError} / 云端：${err.message}` : err.message;
-    throw err;
   }
+  if (!cloudReady) {
+    const hint = !auth.token()
+      ? '登录后可在界面确认临时改用云端识别'
+      : '云端识别暂未开放，请到设置 → 语音识别 里检查';
+    throw new Error(`${baseError}；${hint}`);
+  }
+  const denied = new Error(`${baseError}；可在界面选择临时改用云端识别（消耗平台额度）`);
+  denied.cloudFallback = true;
+  throw denied;
 }
 
 /* 后台预热：失败只记日志，不影响启动；真正的转写请求仍会自己排队等就绪。 */

@@ -105,6 +105,8 @@
       this.onSegmentDebug = handlers.onSegmentDebug || (() => {});
       this.onLevel = handlers.onLevel || (() => {});
       this.onState = handlers.onState || (() => {});
+      this.onMeter = handlers.onMeter || (() => {});
+      this.onBoundary = handlers.onBoundary || (() => {});
       this.reset();
     }
 
@@ -139,6 +141,15 @@
       this.voicedSamples = 0;
       this.pauses = [];
       this.pauseStart = 0;
+      // 采音边界（探测台 / 预热 / 校准 / 低音量提示）
+      this.boundary = null;
+      this.calibration = null;
+      this._sessionThreshold = 0;
+      // 停止收音时挂起的校准直接以 null 结束，按钮不会永远等待
+      const pendingResolve = this._calibrateResolve;
+      this._calibrateResolve = null;
+      this._calibratePromise = null;
+      if (pendingResolve) pendingResolve(null);
     }
 
     get listening() {
@@ -229,6 +240,23 @@
       }
 
       this.active = true;
+      // 采音边界：探测台 meter、A4 预热、A1 校准、A3 低音量提示。
+      // 预校准（设置页刚校准过）直接生效：播种底噪并锁定本会话开口阈值下限。
+      const preCal = this._validCalibration(options && options.calibration);
+      if (preCal) {
+        this.calibration = preCal;
+        this._sessionThreshold = preCal.thresholdRms;
+        this.noise = clamp(preCal.floorRms, 0.0015, 0.02);
+      }
+      if (typeof window !== 'undefined' && window.AudioBoundary) {
+        this.boundary = new window.AudioBoundary({
+          onMeter: (meter) => {
+            try { this.onMeter(meter); } catch (err) { /* 展示层失败不影响采集 */ }
+          },
+          onEvent: (ev) => this._handleBoundaryEvent(ev),
+        });
+        this.boundary.start({ now: Date.now(), calibration: this.calibration });
+      }
       audioTracks[0].onended = () => {
         if (this.active) {
           this.stop('ended');
@@ -267,11 +295,33 @@
 
     handleFrame(frame, rate) {
       let sum = 0;
-      for (let i = 0; i < frame.length; i += 1) sum += frame[i] * frame[i];
+      let peak = 0;
+      for (let i = 0; i < frame.length; i += 1) {
+        const v = frame[i];
+        sum += v * v;
+        const abs = v < 0 ? -v : v;
+        if (abs > peak) peak = abs;
+      }
       const rms = Math.sqrt(sum / frame.length);
       this.onLevel(Math.min(1, rms * 9));
       this.recent.push(rms);
       if (this.recent.length > 6) this.recent.shift();
+
+      // 咳嗽、清嗓、键盘声往往又响又尖；过零率过高时不当作人声，避免把两问粘成一段。
+      const voiceLike = zeroCrossingRate(frame) < 0.35;
+
+      // 采音边界要在 VAD 400ms 预热提前返回之前收到每一帧，
+      // 否则探测台前 400ms 没有读数、校准也会少样本。
+      if (this.boundary) {
+        this.boundary.push({
+          rms,
+          peak,
+          voiceLike,
+          frameMs: (frame.length / rate) * 1000,
+          now: Date.now(),
+          adaptiveNoise: this.noise,
+        });
+      }
 
       // 开头 400ms 只估环境噪声、不出句：一进会议就有底噪时不会先把噪声当成开口。
       // 上限压在 0.02（约 -34dBFS）；但只在「明显比人声轻」的帧上学习——
@@ -286,11 +336,9 @@
         return;
       }
 
-      const onsetThreshold = Math.max(this.sensitivity, this.noise * 2.6);
+      const onsetThreshold = this.effectiveOnset();
       // 收尾阈值明显低于开口阈值：句尾轻声、气声仍算「还在说话」。
       const releaseThreshold = this.releaseThresholdValue();
-      // 咳嗽、清嗓、键盘声往往又响又尖；过零率过高时不当作人声，避免把两问粘成一段。
-      const voiceLike = zeroCrossingRate(frame) < 0.35;
       const strong = rms > onsetThreshold && voiceLike;
       const voiced = rms > releaseThreshold && voiceLike;
 
@@ -341,8 +389,15 @@
       }
     }
 
+    /* 有效开口阈值：自适应阈值与本会话校准阈值的较大者。
+     * 校准过之后，开口阈值不会再被噪声地板学习拉低到用户确认过的水平之下。 */
+    effectiveOnset() {
+      const adaptive = Math.max(this.sensitivity, this.noise * 2.6);
+      return Math.max(adaptive, this._sessionThreshold || 0);
+    }
+
     releaseThresholdValue() {
-      const onset = Math.max(this.sensitivity, this.noise * 2.6);
+      const onset = this.effectiveOnset();
       return Math.max(Math.min(onset * 0.55, onset - 0.001), this.noise * 1.4);
     }
 
@@ -444,7 +499,7 @@
         voicedRatio: durationSamples > 0 ? +(Math.min(1, this.voicedSamples / durationSamples)).toFixed(2) : 0,
         peakRms: +this.peakRms.toFixed(4),
         noise: +this.noise.toFixed(4),
-        onset: +Math.max(this.sensitivity, this.noise * 2.6).toFixed(4),
+        onset: +this.effectiveOnset().toFixed(4),
         release: +this.releaseThresholdValue().toFixed(4),
         silenceMs: Math.round((this.silenceSamples / rate) * 1000),
         silenceLimitMs: this.silenceMs,
@@ -459,6 +514,17 @@
     publish(samples, meta) {
       const rate = this.rate || TARGET_RATE;
       if (!samples || samples.length < rate * 0.3) return;
+      /* 噪声/短片段过滤：极短、低人声占比、能量接近底噪的片段不送识别，省云端成本与本机算力。 */
+      if (meta) {
+        const durationSec = Number(meta.durationSec) || (samples.length / rate);
+        const voicedRatio = Number(meta.voicedRatio) || 0;
+        const speechSec = Number(meta.speechSec) || 0;
+        const peak = Number(meta.peakRms) || 0;
+        const noise = Number(meta.noise) || 0;
+        if (durationSec < 0.45) return;
+        if (durationSec < 1.0 && voicedRatio < 0.25 && speechSec < 0.35) return;
+        if (durationSec < 1.2 && peak < Math.max(0.02, noise * 1.8)) return;
+      }
       const resampled = resampleLinear(samples, rate, TARGET_RATE);
       if (resampled.length < TARGET_RATE * 0.3) return;
       const wav = encodeWav(resampled, TARGET_RATE);
@@ -529,6 +595,62 @@
       this.pauseStart = 0;
 
       this.publish(head, meta);
+    }
+
+    /* 预校准校验：四项数字有限且底噪/阈值为正才生效。 */
+    _validCalibration(cal) {
+      if (!cal || typeof cal !== 'object') return null;
+      const keys = ['floorPct', 'thresholdPct', 'floorRms', 'thresholdRms'];
+      for (const key of keys) {
+        if (!Number.isFinite(Number(cal[key]))) return null;
+      }
+      if (Number(cal.floorRms) <= 0 || Number(cal.thresholdRms) <= 0) return null;
+      return {
+        floorPct: Number(cal.floorPct),
+        thresholdPct: Number(cal.thresholdPct),
+        floorRms: Number(cal.floorRms),
+        thresholdRms: Number(cal.thresholdRms),
+      };
+    }
+
+    _handleBoundaryEvent(ev) {
+      if (ev && ev.type === 'calibrated') {
+        this.calibration = {
+          floorPct: ev.floorPct,
+          thresholdPct: ev.thresholdPct,
+          floorRms: ev.floorRms,
+          thresholdRms: ev.thresholdRms,
+        };
+        this._sessionThreshold = ev.thresholdRms;
+        this.noise = clamp(ev.floorRms, 0.0015, 0.02);
+        const resolve = this._calibrateResolve;
+        this._calibrateResolve = null;
+        this._calibratePromise = null;
+        if (resolve) resolve(this.calibration);
+      }
+      try { this.onBoundary(ev); } catch (err) { /* 展示层失败不影响采集 */ }
+    }
+
+    /* 手动校准（固定 5 秒采集噪声底）。返回 Promise，校准完成时带最新校准值。 */
+    calibrate() {
+      if (!this.active || !this.boundary) return Promise.reject(new Error('请先开始收音'));
+      if (this._calibratePromise) return this._calibratePromise;
+      const promise = new Promise((resolve) => {
+        this._calibrateResolve = resolve;
+        this.boundary.beginCalibration(Date.now());
+        // 兜底：boundary 异常中断时 6.5 秒后放弃，按钮不会永远转圈。
+        setTimeout(() => {
+          if (this._calibrateResolve === resolve) {
+            this._calibrateResolve = null;
+            this._calibratePromise = null;
+            /* 同步回滚 boundary 状态：否则 phase 永远停在 calibrating，A3 与阶段提示失效到停止收音。 */
+            if (this.boundary) this.boundary.cancelCalibration();
+            resolve(null);
+          }
+        }, 6500);
+      }).finally(() => { this._calibratePromise = null; });
+      this._calibratePromise = promise;
+      return promise;
     }
 
     stop(reason, options) {

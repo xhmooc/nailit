@@ -29,6 +29,12 @@ const DEFAULTS = {
     redeem: true,
     hotwords: true,
     sms: false,
+    free_mode: false,
+  },
+  limits: {
+    daily_cost_cap_cents: 100,
+    asr_daily_cost_cap_cents: 500,
+    profile_compress_daily_limit: 5,
   },
   notice: {
     text: '',
@@ -91,6 +97,7 @@ function sanitizeConfig(data) {
   const pricing = src.pricing && typeof src.pricing === 'object' ? src.pricing : {};
   const billing = src.billing && typeof src.billing === 'object' ? src.billing : {};
   const features = src.features && typeof src.features === 'object' ? src.features : {};
+  const limits = src.limits && typeof src.limits === 'object' ? src.limits : {};
   const notice = src.notice && typeof src.notice === 'object' ? src.notice : {};
 
   return {
@@ -134,6 +141,12 @@ function sanitizeConfig(data) {
       redeem: features.redeem !== false,
       hotwords: features.hotwords !== false,
       sms: features.sms === true,
+      free_mode: features.free_mode === true,
+    },
+    limits: {
+      daily_cost_cap_cents: clampInt(limits.daily_cost_cap_cents, 100, 0, 100000),
+      asr_daily_cost_cap_cents: clampInt(limits.asr_daily_cost_cap_cents, 500, 0, 100000),
+      profile_compress_daily_limit: clampInt(limits.profile_compress_daily_limit, 5, 0, 100),
     },
     notice: {
       text: text(notice.text, ''),

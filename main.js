@@ -19,6 +19,7 @@ const asr = require('./src/main/asr');
 const hardware = require('./src/main/hardware');
 const llm = require('./src/main/llm');
 const resume = require('./src/main/resume');
+const profileOpt = require('./src/main/profile-opt');
 const pdfOcr = require('./src/main/pdf-ocr');
 const auth = require('./src/main/auth');
 const cloud = require('./src/main/cloud');
@@ -1389,25 +1390,47 @@ async function pickPdfOcrEngine(notify) {
   return 'indra';
 }
 
-handleIpc('resume:pick', async (event) => {
+function resumePickPayload(text, kind, extra) {
+  const built = kind === 'syllabus'
+    ? profileOpt.buildSyllabusBrief(text)
+    : profileOpt.buildResumeBrief(text);
+  return {
+    ok: true,
+    ...(extra || {}),
+    text,
+    raw_chars: text.length,
+    brief: built.text,
+    brief_chars: built.text.length,
+    fallback: built.fallback,
+    meta: {
+      raw_hash: profileOpt.hashText(text),
+      brief_hash: profileOpt.hashText(built.text),
+      method: 'rules',
+      brief_at: Math.floor(Date.now() / 1000),
+    },
+  };
+}
+
+handleIpc('resume:pick', async (event, payload) => {
+  const kind = payload && payload.kind === 'syllabus' ? 'syllabus' : 'resume';
   const result = await dialog.showOpenDialog(win, {
-    title: '选择简历文件',
+    title: kind === 'syllabus' ? '选择考试大纲文件' : '选择简历文件',
     properties: ['openFile'],
     filters: [
-      { name: '简历文件', extensions: ['txt', 'md', 'docx', 'pdf'] },
+      { name: kind === 'syllabus' ? '大纲文件' : '简历文件', extensions: ['txt', 'md', 'docx', 'pdf'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   });
   if (result.canceled || !result.filePaths.length) return { canceled: true };
 
   const file = result.filePaths[0];
-  const notify = (payload) => {
-    if (!event.sender.isDestroyed()) event.sender.send('resume:progress', payload);
+  const notify = (progress) => {
+    if (!event.sender.isDestroyed()) event.sender.send('resume:progress', progress);
   };
 
   try {
     const text = await resume.parseFile(file);
-    return { ok: true, name: path.basename(file), text };
+    return resumePickPayload(text, kind, { name: path.basename(file) });
   } catch (err) {
     if (!err || err.code !== 'PDF_NEEDS_OCR') {
       return { ok: false, error: err.message };
@@ -1421,15 +1444,67 @@ handleIpc('resume:pick', async (event) => {
         onProgress: notify,
       });
       const text = resume.finalizeText(ocr.text);
-      return { ok: true, name: path.basename(file), text, ocr: engine };
+      return resumePickPayload(text, kind, { name: path.basename(file), ocr: engine });
     } catch (ocrErr) {
       return { ok: false, error: (ocrErr && ocrErr.message) || '扫描版 PDF 识别失败' };
     }
   }
 });
 
+/* 清洗原文 + 规则精简版 + hash 缓存；渲染层保存资料前调用。 */
+handleIpc('profile:prepare', async (event, payload) => {
+  try {
+    const profile = profileOpt.prepareProfile(payload || {});
+    return { ok: true, profile };
+  } catch (err) {
+    return { ok: false, error: err.message || '资料整理失败' };
+  }
+});
+
+/* 可选 AI 精炼：服务端 /api/profile/compress；失败由渲染层静默回退规则版。 */
+handleIpc('profile:compress', async (event, payload) => {
+  const token = auth.token();
+  if (!token) return { ok: false, error: '请先登录账号' };
+  const kind = payload && payload.kind === 'syllabus' ? 'syllabus' : 'resume';
+  const text = String((payload && payload.text) || '').trim();
+  if (!text) return { ok: false, error: '没有可精炼的原文' };
+  try {
+    const response = await fetch(`${auth.baseUrl()}/api/profile/compress`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        kind,
+        text,
+        max_chars: Number(payload && payload.max_chars) || (kind === 'syllabus' ? 700 : 1100),
+      }),
+      signal: AbortSignal.timeout(35000),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data || !data.ok) {
+      const message = (data && data.error && (data.error.message || data.error)) || `AI 精炼失败（HTTP ${response.status}）`;
+      return { ok: false, error: String(message) };
+    }
+    return { ok: true, data: data.data || {} };
+  } catch (err) {
+    return { ok: false, error: err.message || 'AI 精炼暂不可用' };
+  }
+});
+
 handleIpc('asr:transcribe', async (event, payload) => {
-  return asr.transcribe(payload);
+  try {
+    const result = await asr.transcribe(payload);
+    return { ok: true, result };
+  } catch (err) {
+    return {
+      ok: false,
+      error: (err && err.message) || '识别失败',
+      cloudFallback: Boolean(err && err.cloudFallback),
+      status: Number(err && err.status) || 0,
+    };
+  }
 });
 
 handleIpc('asr:warmup', async () => {
@@ -1456,6 +1531,7 @@ handleIpc('llm:answer', async (event, payload) => {
     const text = await llm.streamAnswer(payload.question, {
       history: payload.history,
       recentQA: payload.recentQA,
+      answerMode: payload.answerMode,
       signal: controller.signal,
       onDelta: (delta) => {
         if (!sender.isDestroyed()) sender.send('llm:delta', { id, delta });

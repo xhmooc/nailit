@@ -19,6 +19,7 @@ const DEFAULTS = {
     model: '',
     temperature: 0.4,
     answer_detail: 3, // 回答复杂度：1 极简 / 2 简洁 / 3 标准 / 4 详细 / 5 深入
+    answer_style: 'detailed', // 回答风格：brief 简短 / detailed 详细 / star STAR 法则
     answer_oral: false, // 口语直读模式：关闭时保持原有结构化回答
     official_key: '', // 官方接入专属 Key（icp_ 开头），由运营发放
     official_model: '', // 官方接入的模型名；留空由服务端决定
@@ -40,6 +41,10 @@ const DEFAULTS = {
     job: '',
     resume: '',
     syllabus: '',
+    /* 面试提词用精简版：原文保留在本地，每次问答只发送 brief + 相关片段。 */
+    resume_brief: '',
+    syllabus_brief: '',
+    meta: {},
   },
   audio: {
     source: 'system', // system = 系统声音（面试官）；mic = 麦克风
@@ -90,6 +95,7 @@ const DEFAULTS = {
   setup: {
     done: false, // 首次启动引导是否已完成（跳过也算完成）
     hero_done: false, // 初始化后的起始页是否已经看过；看完或跳过后不再出现
+    skipped: false, // 跳过/暂不完成初始化：已保存当前配置，主界面提示可继续配置
   },
   update: {
     skipped_version: '', // 用户点过「稍后」的版本；同一版本不再自动弹，强制更新除外

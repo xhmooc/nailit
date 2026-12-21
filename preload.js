@@ -115,8 +115,10 @@ const mainApi = {
   onWrittenOcrProgress: (cb) => listen('written:ocr-progress', cb),
   onWrittenCaptureRequest: (cb) => listen('written:capture-request', cb),
   openFolder: (kind) => call('app:open', kind),
-  pickResume: () => call('resume:pick'),
+  pickResume: (payload) => call('resume:pick', payload || {}),
   onResumeProgress: (cb) => listen('resume:progress', cb),
+  profilePrepare: (payload) => call('profile:prepare', payload || {}),
+  profileCompress: (payload) => call('profile:compress', payload || {}),
   diag: (line) => call('diag:log', line),
 
   ask: (payload) => call('llm:answer', payload),

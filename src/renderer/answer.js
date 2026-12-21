@@ -5,6 +5,8 @@ const btnCapture = document.getElementById('btnCapture');
 const hintEl = document.getElementById('hint');
 
 let capturePending = false;
+/* 保存答案原文：复制时要用原始文本，不能用渲染后 innerHTML 拼出来的字符串。 */
+let lastAnswer = '';
 
 function setHint(text) {
   if (hintEl) hintEl.textContent = text;
@@ -19,7 +21,20 @@ function resetCaptureButton() {
 function render(payload) {
   if (!payload) return;
   const answer = String(payload.answer || '').trim();
-  answerEl.textContent = answer || '没有生成答案';
+  lastAnswer = answer;
+  if (answer) {
+    if (window.AnswerRender) {
+      answerEl.innerHTML = window.AnswerRender.renderToHtml(answer, { variant: 'written' });
+      answerEl.style.whiteSpace = '';
+    } else {
+      /* 渲染器缺失时兜底为纯文本，保留换行。 */
+      answerEl.textContent = answer;
+      answerEl.style.whiteSpace = 'pre-wrap';
+    }
+  } else {
+    answerEl.innerHTML = '<span class="empty">没有生成答案</span>';
+    answerEl.style.whiteSpace = '';
+  }
   ocrEl.textContent = String(payload.text || '').trim() || '没有识别到文字';
   const labels = { local: '本地 OCR', cloud: '云端视觉', custom: '自定义视觉', text: '文字重答' };
   providerEl.textContent = labels[payload.provider] || '';
@@ -32,7 +47,7 @@ function render(payload) {
 window.answerApi.onData(render);
 
 document.getElementById('btnCopy').addEventListener('click', async () => {
-  const text = answerEl.textContent || '';
+  const text = lastAnswer || '';
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);

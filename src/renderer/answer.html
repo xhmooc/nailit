@@ -64,6 +64,8 @@
     border-bottom: 2px solid rgba(255, 255, 255, 0.28);
   }
 </style>
+<link rel="stylesheet" href="vendor/katex/katex.min.css" />
+<link rel="stylesheet" href="answer-render.css" />
 </head>
 <body>
   <div class="card">
@@ -81,7 +83,7 @@
         <summary>识别到的题目</summary>
         <div class="ocr" id="ocr"></div>
       </details>
-      <div class="answer" id="answer"><span class="empty">等待截图…</span></div>
+      <div class="answer answer-render" id="answer"><span class="empty">等待截图…</span></div>
     </div>
     <div class="foot">
       <button class="capture" id="btnCapture" type="button">截下一题</button>
@@ -89,6 +91,9 @@
     </div>
   </div>
   <div class="grip" id="grip" title="拖动调整大小"></div>
+  <script src="vendor/katex/katex.min.js"></script>
+  <script src="vendor/highlight/highlight.min.js"></script>
+  <script src="answer-render.js"></script>
   <script src="answer.js"></script>
 </body>
 </html>

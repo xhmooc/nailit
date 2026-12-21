@@ -2,9 +2,11 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'" />
   <title>应声面试</title>
+  <link rel="stylesheet" href="vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="answer-render.css" />
 </head>
 <body>
   <div class="boot-mask" id="bootMask">
@@ -59,12 +61,18 @@
       <button class="primary" id="btnListen">开始听面试官</button>
       <div class="meter"><span id="levelBar"></span></div>
       <button class="ghost source-btn" id="btnSource" title="切换收听来源">电脑声音</button>
+      <button class="ghost source-btn" id="btnCalibrate" type="button" title="静音校准 5 秒（环境音校准）">校准</button>
       <div class="home-status">
         <button class="home-chip auto-chip" id="btnAutoAnswer" type="button" aria-pressed="false" title="自动回答">
           <span class="auto-led"></span>
           <span>自动</span>
         </button>
       </div>
+    </section>
+
+    <section class="audio-hint hidden" id="audioHint" role="status">
+      <span class="audio-hint-dot"></span>
+      <span class="audio-hint-text" id="audioHintText"></span>
     </section>
 
     <section class="control-bar written-bar hidden" id="writtenBar">
@@ -155,10 +163,15 @@
           </div>
           <div class="qhead-row">
             <div class="qhead empty-q" id="qhead">识别到问题后自动编号，点右侧 Q1/Q2 可回看</div>
+            <div class="style-switch" id="answerStyleSwitch" title="切换回答风格，立即生效">
+              <button class="style-pill" data-style="brief" type="button">简短</button>
+              <button class="style-pill" data-style="detailed" type="button">详细</button>
+              <button class="style-pill" data-style="star" type="button">STAR</button>
+            </div>
             <button class="mini hidden" id="btnEditQ" title="手动修改这道题的文字">改题</button>
             <button class="mini hidden" id="btnDelQ" title="删除这道题">删除</button>
           </div>
-          <div class="answer" id="answer">
+          <div class="answer answer-render" id="answer">
             <div class="empty">识别到问题后会自动生成，也可以点任意一条转写直接作答。</div>
           </div>
         </section>
@@ -196,7 +209,7 @@
               <span>答案</span>
               <span class="written-provider" id="writtenProvider"></span>
             </div>
-            <div class="written-answer" id="writtenAnswer"></div>
+            <div class="written-answer answer-render" id="writtenAnswer"></div>
             <div class="written-actions">
               <button class="mini" id="btnWrittenCopy" type="button">复制</button>
               <button class="mini" id="btnWrittenRetry" type="button">重新回答</button>
@@ -396,7 +409,7 @@
           </button>
           <button type="button" class="seg" data-provider="cloud">
             <strong>云端识别</strong>
-            <span>免下载 · 兼容性好</span>
+            <span>免下载 · 需登录 · 平台额度承担</span>
           </button>
           <button type="button" class="seg" data-provider="own">
             <strong>自定义 Key</strong>
@@ -452,8 +465,8 @@
 
         <div id="cloudFields" class="hidden">
           <div class="card">
-            <div class="card-title">云端识别</div>
-            <div class="card-sub">无需下载，登录后即可使用；本机模型不可用时自动切换到这里。</div>
+            <div class="card-title">云端识别（由平台承担额度）</div>
+            <div class="card-sub" id="cloudCostHint">无需下载，需要登录官方账号；全免期云端识别由平台承担成本（约 1.5 元/小时），每日有额度上限，超出后请明天再试或改用本机识别。</div>
           </div>
         </div>
 
@@ -498,7 +511,25 @@
           <button type="button" class="mini" id="btnTestMic">试音 5 秒</button>
           <div class="test-meter"><span id="micTestBar"></span></div>
         </div>
-        <p class="hint-text">点「试音」对着麦克风说话，条子明显跳动说明能收到声音。语速慢或停顿多时，把断句静音调到 1000–1500 毫秒（慢语速）；默认 650 毫秒更快出字。每条转写都能点击作答。</p>
+        <p class="hint-text">点「试音」对着麦克风说话，条子明显跳动说明收到声音。语速慢或停顿多时，把断句静音调到 1000–1500 毫秒（慢语速）；默认 650 毫秒更快出字。每条转写都能点击作答。</p>
+
+        <details class="audio-probe" id="audioProbe">
+          <summary>采音边界探测台</summary>
+          <div class="probe-actions">
+            <button type="button" class="mini primary-mini" id="btnProbeStart">开始监听</button>
+            <button type="button" class="mini" id="btnProbeCalib" disabled>静音校准 5 秒</button>
+            <button type="button" class="mini" id="btnProbeStop" disabled>停止</button>
+          </div>
+          <div class="probe-meter"><span id="probeBar"></span></div>
+          <div class="probe-kpis">
+            <div><span>实时电平 RMS</span><b id="probeRms">--</b></div>
+            <div><span>噪声底（校准值）</span><b id="probeFloor">--</b></div>
+            <div><span>建议开口阈值</span><b id="probeThreshold">--</b></div>
+          </div>
+          <div class="probe-alert" id="probeAlert"></div>
+          <div class="probe-log" id="probeLog"></div>
+          <p class="hint-text">仅在本地实时分析，不录音、不上传、不计费。建议按「开始监听 → 安静 3 秒 → 静音校准 5 秒 → 正常说话」顺序验证。</p>
+        </details>
       </div>
 
       <div class="tab-panel hidden" data-panel="llm">
@@ -535,6 +566,16 @@
         </div>
 
         <div class="card">
+          <div class="card-title">回答风格</div>
+          <div class="segmented" id="llmAnswerStyle">
+            <button class="seg" data-style="brief" type="button"><strong>简短回答</strong><span>结论先行，3～5 句说完</span></button>
+            <button class="seg" data-style="detailed" type="button"><strong>详细回答</strong><span>结论 + 分点展开</span></button>
+            <button class="seg" data-style="star" type="button"><strong>STAR 法则</strong><span>情境·任务·行动·结果</span></button>
+          </div>
+          <p class="hint-text">决定答案的结构：简短回答控长度，详细回答分要点，STAR 按「情境 / 任务 / 行动 / 结果」组织，适合行为面试题。与回答复杂度、口语直读互相独立。</p>
+        </div>
+
+        <div class="card">
           <label class="check"><input id="llmAnswerOral" type="checkbox" /> 口语直读模式</label>
           <p class="hint-text">开启后去掉列表符号和书面过渡语，用短句口语输出，可以直接照着念；关闭时保持原来的结构化回答。与回答复杂度互不影响。</p>
         </div>
@@ -564,21 +605,37 @@
           <input type="file" id="hotwordImportFile" accept=".json,.txt" class="visually-hidden" />
         </div>
 
-        <p class="hint-text top-tip">填得越具体，生成的回答越贴合你的真实经历。背景只在生成回答时使用，不会上传到模型服务之外的地方。</p>
+        <p class="hint-text top-tip">填得越具体，生成的回答越贴合你的真实经历。原文完整保留在本机；面试提词优先发送精简版，避免每题重复发送长文本。</p>
         <label>岗位 / 面试背景 <textarea id="profileJob" rows="4" placeholder="应聘岗位、公司、行业、面试轮次、JD 要点"></textarea></label>
         <label>简历要点
           <div class="upload-row">
             <button type="button" class="mini" id="btnUploadResume">上传简历识别</button>
-            <span class="upload-hint" id="resumeHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）</span>
+            <span class="upload-hint" id="resumeHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）· 原文仅保存在本机</span>
           </div>
           <textarea id="profileResume" rows="8" placeholder="上传简历自动填入，也可以粘贴经历、技能、量化成果"></textarea>
+          <details class="brief-preview hidden" id="resumeBriefBox">
+            <summary id="resumeBriefSummary">查看发给模型的精简版</summary>
+            <pre id="resumeBriefText"></pre>
+            <div class="toolbar">
+              <button type="button" class="mini" id="btnAiResume">AI 精炼</button>
+              <button type="button" class="mini" id="btnRebuildResume">重新整理</button>
+            </div>
+          </details>
         </label>
         <label>考试大纲
           <div class="upload-row">
             <button type="button" class="mini" id="btnUploadSyllabus">上传大纲识别</button>
-            <span class="upload-hint" id="syllabusHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）</span>
+            <span class="upload-hint" id="syllabusHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）· 原文仅保存在本机</span>
           </div>
           <textarea id="profileSyllabus" rows="6" placeholder="上传考试大纲，或粘贴考试范围、题型、重点知识点"></textarea>
+          <details class="brief-preview hidden" id="syllabusBriefBox">
+            <summary id="syllabusBriefSummary">查看发给模型的精简版</summary>
+            <pre id="syllabusBriefText"></pre>
+            <div class="toolbar">
+              <button type="button" class="mini" id="btnAiSyllabus">AI 精炼</button>
+              <button type="button" class="mini" id="btnRebuildSyllabus">重新整理</button>
+            </div>
+          </details>
         </label>
       </div>
 
@@ -777,6 +834,7 @@
       <div class="sheet-title">
         <span>首次初始化</span>
         <span class="sheet-sub" id="obStepLabel">第 1 步 / 共 4 步</span>
+        <span class="pill warn hidden" id="obDownloadBadge">模型下载中</span>
       </div>
       <button class="icon-btn" id="btnCloseOnboarding" title="稍后再说">✕</button>
     </div>
@@ -801,7 +859,7 @@
           </button>
           <button type="button" class="seg" data-provider="cloud">
             <strong>云端识别</strong>
-            <span>免下载 · 兼容性好</span>
+            <span>免下载 · 需登录 · 平台额度</span>
           </button>
           <button type="button" class="seg" data-provider="own">
             <strong>自定义 Key</strong>
@@ -836,10 +894,20 @@
           </div>
         </div>
 
+        <div id="obLocalChoice" class="card hidden">
+          <div class="card-title">本机识别尚未就绪</div>
+          <div class="card-sub" id="obLocalChoiceText">当前电脑配置偏低或模型未下载，可以先下载轻量模型（免费离线），或显式改用云端识别（消耗平台额度）。</div>
+          <div class="card-actions">
+            <button type="button" class="mini primary-mini" id="obChoiceDownload">下载轻量模型</button>
+            <button type="button" class="mini" id="obChoiceCloud">临时用云端</button>
+            <button type="button" class="mini" id="obChoiceLater">稍后配置</button>
+          </div>
+        </div>
+
         <div id="obCloudFields" class="hidden">
           <div class="card">
-            <div class="card-title">云端识别</div>
-            <div class="card-sub">无需下载，登录后即可使用。设置里随时可以切回本机识别。</div>
+            <div class="card-title">云端识别（由平台承担额度）</div>
+            <div class="card-sub" id="obCloudCost">无需下载，需要登录官方账号；云端识别约 1.5 元/小时，由平台额度承担，每人每日有额度上限，超出后请改用本机识别。设置里随时可以切回本机识别。</div>
           </div>
         </div>
 
@@ -856,8 +924,8 @@
         <p class="hint-text" id="obHardware"></p>
       </div>
 
-      <div class="ob-pane hidden" data-pane="2">
-        <p class="hint-text top-tip">选择最接近的岗位，会自动补充该岗位的高频专业词，提升识别准确率；不确定可以选「通用」。</p>
+      <div class="ob-pane hidden" data-pane="3">
+        <p class="hint-text top-tip">可选。选择最接近的岗位会自动补充识别热词；填上背景、上传简历或大纲后，回答会更贴合你的真实经历。原文只保存在本机。</p>
         <div class="job-grid" id="obJobGrid">
           <button type="button" class="job-card" data-job="前端"><strong>前端</strong><span>React · Vue · TypeScript</span></button>
           <button type="button" class="job-card" data-job="后端"><strong>后端</strong><span>Java · Spring Boot · MySQL</span></button>
@@ -868,29 +936,33 @@
           <button type="button" class="job-card" data-job="运维"><strong>运维</strong><span>K8s · Docker · CI/CD</span></button>
           <button type="button" class="job-card" data-job="通用"><strong>通用</strong><span>行为面 · 通用表达</span></button>
         </div>
-        <p class="hint-text">选中的岗位词库会立即写入识别热词；下一步还可以补充具体公司、行业和面试背景。</p>
-      </div>
-
-      <div class="ob-pane hidden" data-pane="3">
-        <p class="hint-text top-tip">可选。填得越具体，生成的回答越贴合你的真实经历；上传简历会自动识别成文字。</p>
         <label>岗位 / 面试背景 <textarea id="obProfileJob" rows="3" placeholder="应聘岗位、公司、行业、面试轮次、JD 要点"></textarea></label>
         <label>简历要点
           <div class="upload-row">
             <button type="button" class="mini" id="obUploadResume">上传简历识别</button>
-            <span class="upload-hint" id="obResumeHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）</span>
+            <span class="upload-hint" id="obResumeHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）· 原文仅保存在本机</span>
           </div>
           <textarea id="obProfileResume" rows="5" placeholder="上传简历自动填入，也可以直接粘贴"></textarea>
+          <details class="brief-preview hidden" id="obResumeBriefBox">
+            <summary id="obResumeBriefSummary">查看发给模型的精简版</summary>
+            <pre id="obResumeBriefText"></pre>
+          </details>
         </label>
         <label>考试大纲
           <div class="upload-row">
             <button type="button" class="mini" id="obUploadSyllabus">上传大纲识别</button>
-            <span class="upload-hint" id="obSyllabusHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）</span>
+            <span class="upload-hint" id="obSyllabusHint">支持 txt / md / docx / pdf（扫描版自动本地 OCR）· 原文仅保存在本机</span>
           </div>
           <textarea id="obProfileSyllabus" rows="4" placeholder="可上传考试大纲，或直接粘贴考试范围与题型"></textarea>
+          <details class="brief-preview hidden" id="obSyllabusBriefBox">
+            <summary id="obSyllabusBriefSummary">查看发给模型的精简版</summary>
+            <pre id="obSyllabusBriefText"></pre>
+          </details>
         </label>
+        <p class="hint-text">这一步可以全部留空；之后在「设置 → 我的资料」里也能补充。</p>
       </div>
 
-      <div class="ob-pane hidden" data-pane="4">
+      <div class="ob-pane hidden" data-pane="2">
         <div class="card">
           <div class="card-title">大模型接入</div>
           <div class="segmented" id="obLlmMode">
@@ -920,7 +992,20 @@
             </div>
             <span class="pill" id="obAuthPill">未登录</span>
           </div>
+          <div class="card-actions">
+            <button type="button" class="mini primary-mini" id="obLoginBtn">登录 / 注册</button>
+          </div>
         </div>
+        <p class="hint-text" id="obCostNote"></p>
+      </div>
+
+      <div class="ob-pane hidden" data-pane="4">
+        <div class="card" id="obSummary"></div>
+        <div class="card hidden" id="obSummaryWarn">
+          <div class="card-title">开始前可以再确认一下</div>
+          <div class="card-sub" id="obSummaryWarnText"></div>
+        </div>
+        <p class="hint-text">完成后仍可在「设置」里修改任何选项；资料原文只保存在本机。</p>
       </div>
     </div>
 
@@ -985,6 +1070,10 @@
   <div class="toast hidden" id="toast"></div>
   <div class="rail-preview hidden" id="railPreview"><img id="railPreviewImg" alt="" /></div>
 
+  <script src="vendor/katex/katex.min.js"></script>
+  <script src="vendor/highlight/highlight.min.js"></script>
+  <script src="answer-render.js"></script>
+  <script src="audio-boundary.js"></script>
   <script src="audio.js"></script>
   <script src="opus.js"></script>
   <script src="app.js"></script>

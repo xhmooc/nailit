@@ -593,7 +593,7 @@
     const localReady = Boolean(asrState && asrState.available);
     /* 自带转写服务按 WAV 上传，不需要 Opus 压缩。 */
     const useCloud = cfg && cfg.asr && cfg.asr.provider !== 'own'
-      && (cfg.asr.provider === 'cloud' || !localReady);
+      && (cfg.asr.provider === 'cloud' || !localReady || cloudFallbackAllowed);
     if (!useCloud || !window.InterviewOpus) return payload;
     try {
       const opus = await window.InterviewOpus.encodeWav(wav, 24000);
@@ -603,6 +603,9 @@
     }
     return payload;
   }
+
+  /* 本机识别失败后，用户确认「本轮临时用云端」的许可：只在本次收音会话内有效。 */
+  let cloudFallbackAllowed = false;
 
   function handleSegment(wav, seconds, meta) {
     queueCount += 1;
@@ -635,8 +638,27 @@
       try {
         const payload = await buildSegmentPayload(wav);
         payload.with_route = true;
+        payload.duration_ms = Math.max(0, Math.round(Number(seconds) * 1000));
+        if (cloudFallbackAllowed) payload.allow_cloud_fallback = true;
         encodeDone = Date.now();
-        const result = await api.transcribe(payload);
+        let result = await api.transcribe(payload);
+        if (result && result.ok === false && result.cloudFallback && !cloudFallbackAllowed) {
+          const useCloud = await askConfirm(
+            '本机识别失败，是否本轮临时使用云端识别？云端识别由平台承担额度（约 1.5 元/小时），会消耗每日额度。',
+            '临时用云端',
+          );
+          if (useCloud) {
+            cloudFallbackAllowed = true;
+            payload.allow_cloud_fallback = true;
+            result = await api.transcribe(payload);
+          }
+        }
+        if (result && result.ok === false) {
+          const err = new Error(result.error || '识别失败');
+          err.cloudFallback = Boolean(result.cloudFallback);
+          throw err;
+        }
+        if (result && result.ok === true) result = result.result;
         asrDone = Date.now();
         const text = typeof result === 'string' ? result : String((result && result.text) || '');
         const route = typeof result === 'object' && result ? String(result.route || '') : '';
@@ -1222,16 +1244,15 @@
       answerEl.innerHTML = '<div class="empty">生成中…</div>';
       return;
     }
-    const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
-    const html = lines.map((line) => {
-      const clean = line.replace(/^[-*•·]\s*/, '');
-      if (/^【/.test(clean) || /^(结论|核心观点)[:：]/.test(clean)) {
-        return `<span class="head">${escapeHtml(clean)}</span>`;
-      }
-      return `<span class="point">${escapeHtml(clean)}</span>`;
-    });
     const stick = nearBottom(answerEl);
-    answerEl.innerHTML = html.join('');
+    if (window.AnswerRender) {
+      answerEl.innerHTML = window.AnswerRender.renderToHtml(text, { variant: 'interview' });
+      answerEl.style.whiteSpace = '';
+    } else {
+      /* 渲染器缺失时兜底为纯文本，保留换行。 */
+      answerEl.textContent = text;
+      answerEl.style.whiteSpace = 'pre-wrap';
+    }
     if (stick) scrollBottom(answerEl);
   }
 
@@ -1247,6 +1268,9 @@
   }
 
   let askQueue = Promise.resolve();
+  /* 自动作答节流：自动模式下两次请求至少间隔 4 秒，避免连问/噪声造成刷请求；手动不限制。 */
+  let lastAutoAskAt = 0;
+  const AUTO_ASK_MIN_GAP_MS = 4000;
 
   /* 自动模式下一段可能切出好几道题：串行逐题作答。
    * 不能只答最后一题（前面的题会永远停在 pending），也不能并发（模型会被打爆）。 */
@@ -1256,7 +1280,7 @@
     if (!force) item.queuedAt = item.queuedAt || Date.now();
     askQueue = askQueue
       .catch(() => {})
-      .then(() => {
+      .then(async () => {
         const alive = questions.find((q) => q.id === id);
         if (!alive) return;
         if (alive.status === 'streaming') return;
@@ -1277,6 +1301,16 @@
           renderRail();
           toast('有题目排队超时已跳过，点题目栏里的「补答」可继续');
           return;
+        }
+        if (!force) {
+          const wait = AUTO_ASK_MIN_GAP_MS - (Date.now() - lastAutoAskAt);
+          if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+          if (autoAnswerSuspended) {
+            if (!alive.answer && alive.status === 'pending') alive.status = 'skipped';
+            renderRail();
+            return;
+          }
+          lastAutoAskAt = Date.now();
         }
         return ask(alive.text, alive.id);
       });
@@ -1353,18 +1387,24 @@
     renderStopBtn(true);
 
     const history = entries
-      .slice(-10)
+      .slice(-6)
       .map((entry) => entry.text)
       .filter((entryText) => entryText !== item.text)
-      .slice(-8);
-    // 追问需要知道上一轮答过什么；只带最近两组，答案各截断 400 字。
+      .slice(-4);
+    // 追问需要知道上一轮答过什么；只带最近 1 轮，问题截 100 字、答案截 200 字。
     const recentQA = questions
       .filter((q) => q.id !== item.id && q.answer && q.answer.trim())
-      .slice(-2)
-      .map((q) => ({ question: q.text, answer: q.answer.trim().slice(0, 400) }));
+      .slice(-1)
+      .map((q) => ({ question: q.text.slice(0, 100), answer: q.answer.trim().slice(0, 200) }));
 
     try {
-      const result = await api.ask({ id, question: item.text, history, recentQA });
+      const result = await api.ask({
+        id,
+        question: item.text,
+        history,
+        recentQA,
+        ...(options && options.answerMode ? { answerMode: options.answerMode } : {}),
+      });
       if (!result.ok) {
         if (result.aborted) {
           item.status = item.answer ? 'done' : 'pending';
@@ -1518,7 +1558,15 @@
     else {
       resetNoSoundWatch();
       updateNotice();
+      /* 停止收音：预热/低音量提示条一并收起。 */
+      hideAudioHint();
+      /* 主链路停止后探测台不再「已接入」：解除绑定，避免假状态和后续校准报错。 */
+      if (probeBoundMain) probeBoundMain = false;
+      probeButtonState();
     }
+    /* 收音状态变化会影响探测台「接入当前收音」语义，设置面板开着时同步按钮。 */
+    const settingsEl = $('settings');
+    if (settingsEl && !settingsEl.classList.contains('hidden')) probeButtonState();
     syncTranscriptEmpty();
     renderSourceBtn();
     syncIdle();
@@ -1532,9 +1580,314 @@
     btn.textContent = mic ? '麦克风' : '电脑声音';
     btn.classList.toggle('mic', mic);
     btn.title = mic ? '当前收听：麦克风（点击切换为电脑声音）' : '当前收听：电脑声音（点击切换为麦克风）';
+    /* 环境音校准只对麦克风有意义：电脑声音（线上会议回环）没有环境底噪问题，
+     * 默认音源下直接隐藏校准按钮，避免误导。 */
+    const calBtn = $('btnCalibrate');
+    if (calBtn) {
+      calBtn.classList.toggle('hidden', !mic);
+      calBtn.title = '仅麦克风需要：静音 5 秒采集环境底噪，校准开口判定';
+    }
     const idleSource = $('btnIdleSource');
     if (idleSource) idleSource.textContent = btn.textContent;
     pushMiniState();
+  }
+
+  /* ---------- 采音边界：预校准、主界面提示、设置页探测台 ----------
+   * 校准结果只存在内存中（本次/下次收音生效），不写入 config.json；
+   * 探测台不开第二条计费会话，也不产生任何计时/扣费记录。 */
+  let pendingCalibration = null;   // 下次开始收音时作为预校准注入的校准结果
+  let calibrating = false;         // 主链路校准中：校准操作自身文案接管 #audioHint
+  let lastMeter = null;            // 主链路最新 meter，供探测台「接入当前收音」显示
+  let probeAudio = null;           // 独立探测实例（主链路未收音时创建）
+  let probeBoundMain = false;      // 探测台直接展示主链路数据，不开第二条流
+  let probeCalibrating = false;
+  let probeLogs = [];              // 探测台日志（最多 20 条，不写应用日志、不记音频内容）
+  let tempCalibAudio = null;       // 未收音时主界面「校准」创建的临时实例
+
+  const LOW_VOLUME_HINT = '音量过低：说话声音较小，可尝试调高系统 / 麦克风音量，或靠近麦克风';
+
+  function setAudioHint(kind, text) {
+    const el = $('audioHint');
+    const textEl = $('audioHintText');
+    if (!el || !textEl) return;
+    textEl.textContent = text;
+    el.classList.toggle('warn', kind === 'warn');
+    el.classList.remove('hidden');
+  }
+
+  function hideAudioHint() {
+    const el = $('audioHint');
+    if (!el) return;
+    el.classList.add('hidden');
+    el.classList.remove('warn');
+  }
+
+  /* 停止/切换音源/改音频设置时取消进行中的临时校准，并忽略其结果。 */
+  function cancelTempCalibration() {
+    if (!tempCalibAudio) return;
+    const inst = tempCalibAudio;
+    tempCalibAudio = null;
+    try { inst.stop(); } catch (err) { /* 忽略释放异常 */ }
+  }
+
+  function probeActive() {
+    return Boolean(probeAudio || probeBoundMain);
+  }
+
+  /* ---------- 主链路 meter / boundary 事件 ---------- */
+  function handleMainMeter(meter) {
+    lastMeter = meter;
+    const settingsEl = $('settings');
+    if (!settingsEl || settingsEl.classList.contains('hidden')) return;
+    if (probeActive()) renderProbeMeter(meter);
+  }
+
+  function handleMainBoundary(ev) {
+    if (probeBoundMain && ev) probeBoundaryEvent(ev);
+    /* 校准期间由校准操作自身的文案接管提示条，boundary 事件不覆盖。 */
+    if (calibrating || !ev) return;
+    if (ev.type === 'phase') {
+      if (ev.phase === 'warmup') setAudioHint('info', '正在稳定采集（预热 3 秒）…');
+      else if (ev.phase === 'listening') hideAudioHint();
+    } else if (ev.type === 'low-volume') {
+      setAudioHint('warn', LOW_VOLUME_HINT);
+    } else if (ev.type === 'normal') {
+      hideAudioHint();
+    }
+  }
+
+  /* 主界面「校准」按钮：收音中校准立即作用于本次会话；未收音时临时采集 5 秒，下次生效。 */
+  async function calibrateMic() {
+    const btn = $('btnCalibrate');
+    if (!audio || !cfg) return;
+    if (btn.disabled) return;
+    if (audio.listening) {
+      calibrating = true;
+      btn.disabled = true;
+      setAudioHint('info', '静音校准中（5 秒），请保持环境安静…');
+      let result = null;
+      try {
+        result = await audio.calibrate();
+      } catch (err) {
+        toast(err && err.message ? err.message : '校准失败', true);
+      }
+      calibrating = false;
+      btn.disabled = false;
+      hideAudioHint();
+      if (result) {
+        toast(`校准完成：底噪 ${result.floorPct.toFixed(1)}%，开口阈值 ${result.thresholdPct.toFixed(1)}%，本次会话生效`);
+      } else if (audio.listening) {
+        toast('校准已取消');
+      }
+      return;
+    }
+    /* 未收音：临时实例采集 5 秒，不启动转写/计费。 */
+    cancelTempCalibration();
+    btn.disabled = true;
+    setAudioHint('info', '静音校准中（5 秒），请保持环境安静…');
+    const inst = new window.InterviewAudio({
+      onMeter: (meter) => { lastMeter = meter; },
+      onBoundary: () => {},
+      onSegment: () => {},
+      onSegmentDebug: () => {},
+      onLevel: () => {},
+      onState: () => {},
+    });
+    tempCalibAudio = inst;
+    let result = null;
+    try {
+      await inst.start(cfg.audio.source, cfg.audio);
+      if (tempCalibAudio !== inst) return; // 已被取消
+      result = await inst.calibrate();
+    } catch (err) {
+      toast(err && err.message ? err.message : '校准失败', true);
+    } finally {
+      try { inst.stop(); } catch (err) { /* 忽略 */ }
+      if (tempCalibAudio === inst) tempCalibAudio = null;
+      btn.disabled = false;
+      hideAudioHint();
+    }
+    if (result) {
+      pendingCalibration = { source: cfg.audio.source, ...result, at: Date.now() };
+      toast(`校准完成：底噪 ${result.floorPct.toFixed(1)}%，开口阈值 ${result.thresholdPct.toFixed(1)}%，下次开始收音生效`);
+    }
+  }
+
+  /* ---------- 设置页探测台 ---------- */
+  function probeAlert(kind, text) {
+    const el = $('probeAlert');
+    if (!el) return;
+    el.className = kind ? `probe-alert show ${kind}` : 'probe-alert';
+    el.textContent = text || '';
+  }
+
+  function probeLog(text) {
+    probeLogs.push(`${new Date().toLocaleTimeString()} ${text}`);
+    if (probeLogs.length > 20) probeLogs = probeLogs.slice(-20);
+    renderProbeLogs();
+  }
+
+  function renderProbeLogs() {
+    const el = $('probeLog');
+    if (el) el.textContent = probeLogs.join('\n');
+  }
+
+  function renderProbeMeter(meter) {
+    if (!meter) return;
+    const bar = $('probeBar');
+    const kpiRms = $('probeRms');
+    if (bar) {
+      const pct = Math.max(0, Math.min(100, Number(meter.rmsPct) || 0));
+      bar.style.width = `${pct.toFixed(1)}%`;
+    }
+    if (kpiRms) {
+      kpiRms.textContent = `${(Number(meter.rmsPct) || 0).toFixed(1)}%`;
+    }
+    /* 未校准也显示 boundary 实时估算的底噪/开口阈值；校准进行中不刷新，避免旧值跳动。 */
+    if (!probeCalibrating) {
+      renderProbeCalibration(meter);
+    }
+  }
+
+  function renderProbeCalibration(cal) {
+    const floorEl = $('probeFloor');
+    const threshEl = $('probeThreshold');
+    if (floorEl && cal) floorEl.textContent = `${Number(cal.floorPct).toFixed(1)}%`;
+    if (threshEl && cal) threshEl.textContent = `${Number(cal.thresholdPct).toFixed(1)}%`;
+  }
+
+  function probeBoundaryEvent(ev) {
+    if (!ev) return;
+    if (ev.type === 'phase' && ev.phase === 'warmup') probeLog('预热中（3 秒）');
+    else if (ev.type === 'calibrated') {
+      renderProbeCalibration(ev);
+      probeLog(`校准完成：底噪 ${Number(ev.floorPct).toFixed(1)}%，开口阈值 ${Number(ev.thresholdPct).toFixed(1)}%`);
+    } else if (ev.type === 'low-volume') {
+      probeLog('检测到低音量');
+      probeAlert('warn', LOW_VOLUME_HINT);
+    } else if (ev.type === 'normal') {
+      probeAlert(null, '');
+    }
+  }
+
+  function probeButtonState() {
+    const startBtn = $('btnProbeStart');
+    const stopBtn = $('btnProbeStop');
+    const calBtn = $('btnProbeCalib');
+    const active = probeActive();
+    if (startBtn) {
+      startBtn.disabled = active;
+      startBtn.textContent = (audio && audio.listening) ? '接入当前收音' : '开始监听';
+    }
+    if (stopBtn) stopBtn.disabled = !active;
+    if (calBtn) {
+      /* 校准只对麦克风有意义：电脑声音（线上回环）底噪是数字静音，校准会误导，直接隐藏。 */
+      calBtn.style.display = cfg.audio.source === 'mic' ? '' : 'none';
+      calBtn.disabled = !active || probeCalibrating;
+      calBtn.textContent = probeCalibrating ? '校准中…' : '静音校准 5 秒';
+    }
+  }
+
+  async function startProbe() {
+    if (probeActive()) {
+      stopProbe();
+      return;
+    }
+    probeLogs = [];
+    renderProbeLogs();
+    if (audio && audio.listening) {
+      /* 主链路正在收音：绑定展示，不开第二条流。 */
+      probeBoundMain = true;
+      probeButtonState();
+      if (lastMeter) renderProbeMeter(lastMeter);
+      if (audio.calibration) renderProbeCalibration(audio.calibration);
+      probeLog('已接入当前收音会话');
+      return;
+    }
+    try {
+      probeAudio = new window.InterviewAudio({
+        onMeter: (meter) => { renderProbeMeter(meter); },
+        onBoundary: (ev) => probeBoundaryEvent(ev),
+        onSegment: () => {},
+        onSegmentDebug: () => {},
+        onLevel: () => {},
+        onState: () => {},
+      });
+      await probeAudio.start(cfg.audio.source, cfg.audio);
+      probeAlert(null, '');
+      probeButtonState();
+      probeLog(`已开始监听（${cfg.audio.source === 'mic' ? '麦克风' : '电脑声音'}）`);
+    } catch (err) {
+      probeAudio = null;
+      probeButtonState();
+      const msg = err && err.message ? err.message : String(err);
+      probeAlert('err', msg);
+      probeLog(`启动失败：${msg}`);
+      toast(msg, true);
+    }
+  }
+
+  function stopProbe() {
+    if (probeBoundMain) {
+      probeBoundMain = false;
+      probeLog('已解除与当前收音会话的绑定');
+    }
+    if (probeAudio) {
+      const inst = probeAudio;
+      probeAudio = null;
+      try { inst.stop(); } catch (err) { /* 忽略 */ }
+      probeLog('已停止探测');
+    }
+    const bar = $('probeBar');
+    if (bar) bar.style.width = '0%';
+    const kpiRms = $('probeRms');
+    if (kpiRms) kpiRms.textContent = '--';
+    probeAlert(null, '');
+    probeButtonState();
+  }
+
+  async function probeCalibrate() {
+    if (probeCalibrating) return;
+    const inst = probeBoundMain ? audio : probeAudio;
+    if (!inst) return;
+    probeCalibrating = true;
+    probeButtonState();
+    probeLog('静音校准中（5 秒）：请保持环境安静，不要说话。');
+    let result = null;
+    try {
+      result = await inst.calibrate();
+    } catch (err) {
+      probeLog(`校准失败：${err && err.message ? err.message : err}`);
+    }
+    probeCalibrating = false;
+    probeButtonState();
+    if (result) {
+      renderProbeCalibration(result);
+      /* 「校准完成：底噪…」由 boundary 的 calibrated 事件统一打印（probeBoundaryEvent），此处不再重复。 */
+      if (probeBoundMain) {
+        /* 绑定主链路：结果立即作用于本次会话。 */
+        probeLog('结果已立即作用于本次收音会话');
+      } else {
+        pendingCalibration = { source: cfg.audio.source, ...result, at: Date.now() };
+        probeLog('下次开始收音生效');
+      }
+    }
+  }
+
+  /* 关闭设置面板时清理独立探测实例；绑定主链路只解除绑定。 */
+  function cleanupProbe() {
+    if (probeCalibrating) {
+      const inst = probeAudio;
+      probeCalibrating = false;
+      if (inst) {
+        try { inst.stop(); } catch (err) { /* 忽略 */ }
+      }
+    }
+    if (probeAudio) stopProbe();
+    else if (probeBoundMain) {
+      probeBoundMain = false;
+      probeButtonState();
+    }
   }
 
   /* ---------- 没声音提醒 ----------
@@ -1588,6 +1941,12 @@
   /* 切换收听来源：正在收音时自动重启，免去「停止再开始」。 */
   async function toggleSource() {
     if (!cfg) return;
+    // 切换音源：预校准针对旧音源，作废并收起相关提示。
+    pendingCalibration = null;
+    cancelTempCalibration();
+    /* 探测台的绑定/独立实例也指向旧音源，一并清掉，避免探测台继续显示旧音源的表。 */
+    if (probeAudio || probeBoundMain) stopProbe();
+    hideAudioHint();
     const prev = cfg.audio.source;
     const next = prev === 'mic' ? 'system' : 'mic';
     const wasListening = Boolean(audio && audio.listening);
@@ -1609,6 +1968,8 @@
       return;
     }
     renderSourceBtn();
+    /* 音源变了：探测台的校准按钮门控（仅麦克风）要跟着刷新。 */
+    probeButtonState();
     const voice = next === 'mic' ? '麦克风（现场面试）' : '电脑声音（面试官）';
     if (wasListening) {
       try {
@@ -1864,7 +2225,13 @@
     pushMiniState();
     try {
       // 先启动采音：音频和 ASR 都就绪后再开始计费，避免启动失败也扣时长。
-      await audio.start(cfg.audio.source, cfg.audio);
+      // 有预校准结果且音源一致时一并注入（探测台/主界面校准产生的），让首句就有边界判断。
+      const injectedCalibration = pendingCalibration && pendingCalibration.source === cfg.audio.source
+        ? pendingCalibration
+        : null;
+      await audio.start(cfg.audio.source, { ...cfg.audio, calibration: injectedCalibration });
+      /* 预校准只对本次收音生效：启动成功后立即清空，避免之后每次收音都重复注入。 */
+      pendingCalibration = null;
       if (official) {
         const started = await beginUsage();
         if (!started) {
@@ -1875,6 +2242,8 @@
       }
       setListeningUi(true);
       autoAnswerSuspended = false;
+      cloudFallbackAllowed = false;
+      clearAsrRouteNote();
       if (official) usageTick();
     } catch (err) {
       setListeningUi(false);
@@ -1891,6 +2260,7 @@
   function applyAudioState(state) {
     if (state === 'ended') {
       autoAnswerSuspended = true;
+      cloudFallbackAllowed = false;
       flushPendingTail({ auto: false });
       setListeningUi(false);
       endUsage(true).then(() => renderAuth()).catch(() => {});
@@ -1904,6 +2274,7 @@
   /* 用户主动停止：先清挂起半句并登记（不自动作答），再冲刷识别队列、最后结算。 */
   async function stopListeningAndSettle() {
     autoAnswerSuspended = true;
+    cloudFallbackAllowed = false;
     flushPendingTail({ auto: false });
     if (audio && audio.listening) audio.stop();
     setListeningUi(false);
@@ -1965,7 +2336,19 @@
         );
         return;
       }
-      showNotice('识别还没准备好，先在设置里选好识别方式。', '去设置', () => openSettings('engine'));
+      const modelMissing = Boolean(assets && assets.items && assets.items.some((item) => item.kind === 'model' && !item.ready));
+      showNotice(
+        modelMissing
+          ? '本机模型还没下载完成，点击去设置继续下载（也可在设置里显式改用云端识别）。'
+          : '识别还没准备好，先在设置里选好识别方式。',
+        modelMissing ? '继续下载' : '去设置',
+        () => openSettings('engine'),
+      );
+      return;
+    }
+    /* 跳过/暂未完成初始化：保留提示，随时可回到检查页继续配置。 */
+    if (cfg.setup && cfg.setup.skipped) {
+      showNotice('初始化还没完成：识别或资料可在设置里继续配置。', '继续配置', () => openOnboarding());
       return;
     }
     /* 自带 Key 的大模型不经过官方计费，不要求登录。 */
@@ -2357,19 +2740,98 @@
   }
 
   /* ---------- 简历 / 大纲上传识别 ---------- */
-  const RESUME_HINT_DEFAULT = '支持 txt / md / docx / pdf（扫描版自动本地 OCR）';
+  const RESUME_HINT_DEFAULT = '支持 txt / md / docx / pdf（扫描版自动本地 OCR）· 原文仅保存在本机';
   let resumeHintEl = null;
   let resumeBusy = false;
 
-  api.onResumeProgress((progress) => {
-    if (resumeHintEl && progress && progress.text) resumeHintEl.textContent = progress.text;
-  });
+  /* 提词精简版状态：原文完整保留在本地，每次问答只发 brief + 相关片段。 */
+  const pendingProfile = {
+    resume_brief: '',
+    syllabus_brief: '',
+    meta: {},
+    dirty: { resume: false, syllabus: false },
+    file: { resume: '', syllabus: '' },
+    fallback: { resume: false, syllabus: false },
+  };
+
+  function profileKindOf(targetId) {
+    return /syllabus/i.test(String(targetId || '')) ? 'syllabus' : 'resume';
+  }
+
+  function syncPendingFromConfig(profile) {
+    const src = profile || {};
+    pendingProfile.resume_brief = String(src.resume_brief || '');
+    pendingProfile.syllabus_brief = String(src.syllabus_brief || '');
+    pendingProfile.meta = src.meta && typeof src.meta === 'object' ? { ...src.meta } : {};
+    pendingProfile.dirty.resume = false;
+    pendingProfile.dirty.syllabus = false;
+    pendingProfile.fallback.resume = Boolean(pendingProfile.meta.resume_fallback);
+    pendingProfile.fallback.syllabus = Boolean(pendingProfile.meta.syllabus_fallback);
+  }
+
+  function profileHintText(kind) {
+    const ids = kind === 'resume'
+      ? { input: 'profileResume', obInput: 'obProfileResume' }
+      : { input: 'profileSyllabus', obInput: 'obProfileSyllabus' };
+    const input = $(ids.input) || $(ids.obInput);
+    const raw = input ? input.value : '';
+    const brief = pendingProfile[`${kind}_brief`] || '';
+    if (pendingProfile.dirty[kind]) {
+      return `原文已修改（${raw.length} 字），保存时自动重新整理精简版`;
+    }
+    if (!raw && !brief) return RESUME_HINT_DEFAULT;
+    const file = pendingProfile.file[kind] ? ` · ${pendingProfile.file[kind]}` : '';
+    const fallback = pendingProfile.fallback[kind] ? ' · 未识别到标准结构，已按原文截取' : '';
+    if (!brief) return `原文 ${raw.length} 字${file}${fallback}`;
+    return `原文 ${raw.length} 字 · 提词精简版 ${brief.length} 字${fallback}${file}`;
+  }
+
+  function renderProfileBriefUi() {
+    const map = [
+      { kind: 'resume', hint: 'resumeHint', obHint: 'obResumeHint', box: 'resumeBriefBox', summary: 'resumeBriefSummary', pre: 'resumeBriefText' },
+      { kind: 'syllabus', hint: 'syllabusHint', obHint: 'obSyllabusHint', box: 'syllabusBriefBox', summary: 'syllabusBriefSummary', pre: 'syllabusBriefText' },
+    ];
+    for (const item of map) {
+      const brief = pendingProfile[`${item.kind}_brief`] || '';
+      const text = profileHintText(item.kind);
+      for (const id of [item.hint, item.obHint]) {
+        const el = $(id);
+        if (el) el.textContent = text;
+      }
+      for (const [boxId, summaryId, preId] of [
+        [item.box, item.summary, item.pre],
+        [`ob${item.box.charAt(0).toUpperCase()}${item.box.slice(1)}`, `ob${item.summary.charAt(0).toUpperCase()}${item.summary.slice(1)}`, `ob${item.pre.charAt(0).toUpperCase()}${item.pre.slice(1)}`],
+      ]) {
+        const box = $(boxId);
+        if (!box) continue;
+        box.classList.toggle('hidden', !brief);
+        const summary = $(summaryId);
+        if (summary) summary.textContent = `查看发给模型的精简版（${brief.length} 字）`;
+        const pre = $(preId);
+        if (pre) pre.textContent = brief;
+      }
+    }
+  }
+
+  function setProfileInputValue(targetId, value) {
+    const target = $(targetId);
+    if (target) target.value = value;
+    const mirror = {
+      profileResume: 'obProfileResume',
+      obProfileResume: 'profileResume',
+      profileSyllabus: 'obProfileSyllabus',
+      obProfileSyllabus: 'profileSyllabus',
+    }[targetId];
+    const other = mirror ? $(mirror) : null;
+    if (other && other.value !== value) other.value = value;
+  }
 
   async function uploadResume(targetId, hintId) {
     if (resumeBusy) {
       toast('正在识别文件，请稍候', true);
       return;
     }
+    const kind = profileKindOf(targetId);
     const hint = $(hintId);
     resumeHintEl = hint;
     if (hint) hint.textContent = '识别中…';
@@ -2377,7 +2839,7 @@
     try {
       let result;
       try {
-        result = await api.pickResume();
+        result = await api.pickResume({ kind });
       } catch (err) {
         if (hint) hint.textContent = '识别失败';
         toast(err.message, true);
@@ -2385,7 +2847,7 @@
       }
 
       if (!result || result.canceled) {
-        if (hint) hint.textContent = RESUME_HINT_DEFAULT;
+        renderProfileBriefUi();
         return;
       }
       if (!result.ok) {
@@ -2394,26 +2856,147 @@
         return;
       }
 
-      const target = $(targetId);
-      if (target) target.value = result.text;
-      const mirror = {
-        profileResume: 'obProfileResume',
-        obProfileResume: 'profileResume',
-        profileSyllabus: 'obProfileSyllabus',
-        obProfileSyllabus: 'profileSyllabus',
-      }[targetId];
-      const other = mirror ? $(mirror) : null;
-      if (other) other.value = result.text;
-      const ocrTag = result.ocr ? ' · 本地 OCR' : '';
-      if (hint) hint.textContent = `已识别 ${result.text.length} 字 · ${result.name}${ocrTag}`;
+      setProfileInputValue(targetId, result.text);
+      pendingProfile[`${kind}_brief`] = String(result.brief || '');
+      pendingProfile.dirty[kind] = false;
+      pendingProfile.file[kind] = String(result.name || '');
+      pendingProfile.fallback[kind] = Boolean(result.fallback);
+      const meta = result.meta || {};
+      pendingProfile.meta = {
+        ...pendingProfile.meta,
+        [`${kind}_raw_hash`]: meta.raw_hash || '',
+        [`${kind}_brief_hash`]: meta.brief_hash || '',
+        [`${kind}_fallback`]: Boolean(result.fallback),
+        brief_method: 'rules',
+        brief_at: meta.brief_at || Math.floor(Date.now() / 1000),
+        raw_chars: { ...(pendingProfile.meta.raw_chars || {}), [kind]: result.raw_chars || result.text.length },
+        brief_chars: { ...(pendingProfile.meta.brief_chars || {}), [kind]: result.brief_chars || (result.brief || '').length },
+      };
+      renderProfileBriefUi();
+      const briefLen = (result.brief || '').length;
+      const fallbackNote = result.fallback ? '未识别到标准结构，已按原文截取精简版；' : '';
       toast(result.ocr
-        ? `已通过本地 OCR 识别「${result.name}」，共 ${result.text.length} 字`
-        : `已识别「${result.name}」，共 ${result.text.length} 字`);
+        ? `已通过本地 OCR 识别「${result.name}」，原文 ${result.text.length} 字，已整理为 ${briefLen} 字提词版`
+        : `已识别「${result.name}」，原文 ${result.text.length} 字，已整理为 ${briefLen} 字提词版${fallbackNote ? `（${fallbackNote}）` : ''}`);
     } finally {
       resumeBusy = false;
       if (resumeHintEl === hint) resumeHintEl = null;
     }
   }
+
+  function markProfileDirty(targetId) {
+    const kind = profileKindOf(targetId);
+    pendingProfile.dirty[kind] = true;
+    renderProfileBriefUi();
+  }
+
+  async function aiRefineProfile(kind) {
+    const inputId = kind === 'syllabus' ? 'profileSyllabus' : 'profileResume';
+    const text = ($(inputId) && $(inputId).value) || '';
+    if (!text.trim()) {
+      toast('先上传或粘贴原文，再使用 AI 精炼', true);
+      return;
+    }
+    const btn = $(kind === 'syllabus' ? 'btnAiSyllabus' : 'btnAiResume');
+    if (btn) { btn.disabled = true; btn.textContent = '精炼中…'; }
+    try {
+      const result = await api.profileCompress({ kind, text, max_chars: kind === 'syllabus' ? 700 : 1100 });
+      if (!result || !result.ok) {
+        toast('AI 精炼暂不可用，已使用本地精简版');
+        return;
+      }
+      const refined = String((result.data && result.data.text) || '').trim();
+      if (!refined) {
+        toast('AI 精炼暂不可用，已使用本地精简版');
+        return;
+      }
+      pendingProfile[`${kind}_brief`] = refined;
+      pendingProfile.fallback[kind] = false;
+      const meta = pendingProfile.meta || (pendingProfile.meta = {});
+      delete meta[`${kind}_brief_hash`];
+      meta.brief_method = `llm:${(result.data && result.data.model) || 'model'}`;
+      meta.brief_at = Math.floor(Date.now() / 1000);
+      meta[`${kind}_fallback`] = false;
+      meta.brief_chars = { ...(meta.brief_chars || {}), [kind]: refined.length };
+      pendingProfile.dirty[kind] = false;
+      renderProfileBriefUi();
+      toast(`已精炼为 ${refined.length} 字`);
+    } catch (err) {
+      toast('AI 精炼暂不可用，已使用本地精简版');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'AI 精炼'; }
+    }
+  }
+
+  function rebuildProfileBrief(kind) {
+    const inputId = kind === 'syllabus' ? 'profileSyllabus' : 'profileResume';
+    const text = ($(inputId) && $(inputId).value) || '';
+    pendingProfile.dirty[kind] = false;
+    pendingProfile.meta = { ...(pendingProfile.meta || {}) };
+    delete pendingProfile.meta[`${kind}_raw_hash`];
+    delete pendingProfile.meta[`${kind}_brief_hash`];
+    pendingProfile.meta[`${kind}_fallback`] = false;
+    api.profilePrepare({
+      job: ($('profileJob') && $('profileJob').value) || '',
+      resume: ($('profileResume') && $('profileResume').value) || '',
+      syllabus: ($('profileSyllabus') && $('profileSyllabus').value) || '',
+      resume_brief: pendingProfile.resume_brief,
+      syllabus_brief: pendingProfile.syllabus_brief,
+      meta: pendingProfile.meta,
+    }).then((result) => {
+      if (!result || !result.ok) return;
+      const profile = result.profile || {};
+      pendingProfile.resume_brief = profile.resume_brief || '';
+      pendingProfile.syllabus_brief = profile.syllabus_brief || '';
+      pendingProfile.meta = profile.meta || {};
+      pendingProfile.fallback.resume = Boolean(pendingProfile.meta.resume_fallback);
+      pendingProfile.fallback.syllabus = Boolean(pendingProfile.meta.syllabus_fallback);
+      pendingProfile.dirty.resume = false;
+      pendingProfile.dirty.syllabus = false;
+      renderProfileBriefUi();
+      toast('已重新整理精简版');
+    }).catch(() => {});
+  }
+
+  /* 保存前统一清洗原文并生成/复用精简版；失败时回退保留原文，不阻塞保存。 */
+  async function prepareProfileForSave(job, resume, syllabus) {
+    try {
+      const result = await api.profilePrepare({
+        job,
+        resume,
+        syllabus,
+        resume_brief: pendingProfile.resume_brief,
+        syllabus_brief: pendingProfile.syllabus_brief,
+        meta: pendingProfile.meta,
+      });
+      if (result && result.ok && result.profile) {
+        const profile = result.profile;
+        pendingProfile.resume_brief = profile.resume_brief || '';
+        pendingProfile.syllabus_brief = profile.syllabus_brief || '';
+        pendingProfile.meta = profile.meta || {};
+        pendingProfile.dirty.resume = false;
+        pendingProfile.dirty.syllabus = false;
+        pendingProfile.fallback.resume = Boolean(pendingProfile.meta.resume_fallback);
+        pendingProfile.fallback.syllabus = Boolean(pendingProfile.meta.syllabus_fallback);
+        renderProfileBriefUi();
+        return profile;
+      }
+    } catch (err) {
+      // 整理失败不阻塞保存
+    }
+    return {
+      job: String(job || ''),
+      resume: String(resume || ''),
+      syllabus: String(syllabus || ''),
+      resume_brief: pendingProfile.resume_brief || '',
+      syllabus_brief: pendingProfile.syllabus_brief || '',
+      meta: pendingProfile.meta || {},
+    };
+  }
+
+  api.onResumeProgress((progress) => {
+    if (resumeHintEl && progress && progress.text) resumeHintEl.textContent = progress.text;
+  });
 
   /* ---------- 账号 / 时长计费 ---------- */
   /* 服务端没返回时的兜底策略，只用于展示与兜底判断，不代表真实价格。 */
@@ -2489,6 +3072,7 @@
   }
 
   function renderCloudBits() {
+    if ($('asrProvider') && $('cloudCostHint')) renderAsrMode();
     const pricing = $('accountPricing');
     if (pricing) pricing.textContent = pricingText();
 
@@ -2963,10 +3547,12 @@
       await startAfterAuth();
       return;
     }
-    // 首次引导停在登录这步时，登录成功即视为这一步完成，直接收尾进入主界面。
+    // 首次引导过程中登录成功：停在当前步刷新状态，不自动关闭引导，由用户检查后完成。
     const ob = $('onboarding');
-    if (authState && authState.logged_in && ob && !ob.classList.contains('hidden') && obStep === OB_STEPS.length) {
-      await finishOnboarding();
+    if (ob && !ob.classList.contains('hidden')) {
+      obSyncLlmMode();
+      renderOnboardAuth();
+      renderObSummary();
       return;
     }
     updateNotice();
@@ -3295,8 +3881,8 @@
 
   async function reopenOnboarding() {
     closeSettings();
-    // 从设置里重新运行时要回到第 1 步，而不是停在上次关闭时的步骤。
-    obStep = 1;
+    // 从设置里重新运行：先看摘要页，可点「修改」直达对应步骤。
+    obStep = OB_STEPS.length;
     await openOnboarding();
   }
 
@@ -4009,7 +4595,18 @@
         noEl.classList.add('hidden');
       }
     }
-    $('writtenAnswer').textContent = writtenActive.answer || '';
+    const ansEl = $('writtenAnswer');
+    const raw = writtenActive.answer || '';
+    if (!raw.trim()) {
+      ansEl.textContent = '';
+      ansEl.style.whiteSpace = '';
+    } else if (window.AnswerRender) {
+      ansEl.innerHTML = window.AnswerRender.renderToHtml(raw, { variant: 'written' });
+      ansEl.style.whiteSpace = '';
+    } else {
+      ansEl.textContent = raw;
+      ansEl.style.whiteSpace = 'pre-wrap';
+    }
     $('writtenProvider').textContent = writtenProviderLabel(writtenActive.provider);
     writtenEditOpen = false;
     $('writtenOcr').classList.remove('hidden');
@@ -4484,6 +5081,20 @@
     $('settings').querySelector('.sheet-body').scrollTop = 0;
   }
 
+  function cloudLimitCents() {
+    const limits = (cloud && cloud.config && cloud.config.limits) || {};
+    return {
+      daily: Number.isFinite(Number(limits.daily_cost_cap_cents)) ? Number(limits.daily_cost_cap_cents) : 100,
+      asr: Number.isFinite(Number(limits.asr_daily_cost_cap_cents)) ? Number(limits.asr_daily_cost_cap_cents) : 500,
+    };
+  }
+
+  function dailyCapText() {
+    const cents = cloudLimitCents().daily;
+    if (cents <= 0) return '不限';
+    return `${(cents / 100).toFixed(cents % 100 ? 2 : 0)} 元`;
+  }
+
   function renderAsrMode() {
     const provider = $('asrProvider').value;
     for (const seg of document.querySelectorAll('#asrMode .seg')) {
@@ -4492,6 +5103,10 @@
     $('llamaFields').classList.toggle('hidden', provider !== 'llama');
     $('cloudFields').classList.toggle('hidden', provider !== 'cloud');
     $('ownFields').classList.toggle('hidden', provider !== 'own');
+    const hint = $('cloudCostHint');
+    if (hint) {
+      hint.textContent = `无需下载，需要登录官方账号；云端识别约 1.5 元/小时，全免期由平台承担成本。每人每日 AI 额度 ${dailyCapText()}（ASR + LLM 合计），超出后请明天再试或改用本机识别（免费）。`;
+    }
   }
 
   function setProvider(provider) {
@@ -4958,6 +5573,44 @@
     }
   }
 
+  /* 回答风格：设置页三选一与答案区快捷切换共用同一份状态，选中态只由 cfg 驱动，
+   * 保存失败时不更新 cfg，再调一次 sync 就能把高亮退回真实状态。 */
+  const ANSWER_STYLES_UI = ['brief', 'detailed', 'star'];
+  const ANSWER_STYLE_LABELS = { brief: '简短回答', detailed: '详细回答', star: 'STAR 法则' };
+
+  function currentAnswerStyle() {
+    const style = cfg && cfg.llm ? cfg.llm.answer_style : '';
+    return ANSWER_STYLES_UI.indexOf(style) >= 0 ? style : 'detailed';
+  }
+
+  function syncAnswerStyleUi() {
+    const style = currentAnswerStyle();
+    for (const seg of document.querySelectorAll('#llmAnswerStyle .seg')) {
+      seg.classList.toggle('active', seg.dataset.style === style);
+    }
+    for (const pill of document.querySelectorAll('#answerStyleSwitch .style-pill')) {
+      pill.classList.toggle('active', pill.dataset.style === style);
+      pill.title = ANSWER_STYLE_LABELS[pill.dataset.style] || '';
+    }
+  }
+
+  async function saveAnswerStyle(style) {
+    if (!cfg || ANSWER_STYLES_UI.indexOf(style) < 0) return;
+    if (style === currentAnswerStyle()) {
+      /* 同值也刷新高亮：冷启动未打开过设置时按钮可能还没有 .active。 */
+      syncAnswerStyleUi();
+      return;
+    }
+    try {
+      cfg = await api.saveConfig({ llm: { answer_style: style } });
+      syncAnswerStyleUi();
+      toast(`回答风格已切换为「${ANSWER_STYLE_LABELS[style]}」，下一次回答立即生效`);
+    } catch (err) {
+      toast(err.message || '回答风格保存失败', true);
+      syncAnswerStyleUi();
+    }
+  }
+
   function fillSettings() {
     for (const seg of document.querySelectorAll('#llmMode .seg')) {
       seg.classList.toggle('active', seg.dataset.mode === (cfg.llm.mode === 'own' ? 'own' : 'official'));
@@ -4970,6 +5623,9 @@
     $('llmAnswerDetail').value = Math.max(1, Math.min(5, Number(cfg.llm.answer_detail) || 3));
     syncAnswerDetail();
     $('llmAnswerOral').checked = Boolean(cfg.llm.answer_oral);
+    syncAnswerStyleUi();
+    /* 设置面板打开时同步探测台按钮态（按钮文案依赖 audio.listening / 探测状态）。 */
+    probeButtonState();
 
     $('asrBin').value = cfg.asr.llama_bin || '';
     $('asrModelPath').value = cfg.asr.llama_model || '';
@@ -4997,6 +5653,8 @@
     $('profileJob').value = cfg.profile.job || '';
     $('profileResume').value = cfg.profile.resume || '';
     $('profileSyllabus').value = cfg.profile.syllabus || '';
+    syncPendingFromConfig(cfg.profile || {});
+    renderProfileBriefUi();
 
     $('audioSensitivity').value = cfg.audio.sensitivity;
     $('audioSilence').value = cfg.audio.silence_ms;
@@ -5041,6 +5699,7 @@
     if (!authState) await refreshAuth();
     fillSettings();
     $('settings').classList.remove('hidden');
+    probeButtonState();
     const current = document.querySelector('.tab.active');
     switchTab(tab || (current && current.dataset.tab) || 'engine');
     await refreshAudioDevices();
@@ -5052,6 +5711,7 @@
   }
 
   function closeSettings() {
+    cleanupProbe();
     api.winSet('opacity', cfg ? (Number(cfg.ui.opacity) || 1) : 1);
     api.winSet('protect', cfg ? Boolean(cfg.ui.content_protection) : true);
     applyTheme(cfg ? cfg.ui.theme : 'light');
@@ -5085,6 +5745,7 @@
         model: llmModel,
         temperature: cfg.llm.temperature,
         answer_detail: Math.max(1, Math.min(5, Number($('llmAnswerDetail').value) || 3)),
+        answer_style: currentAnswerStyle(),
         answer_oral: $('llmAnswerOral').checked,
         mode,
         official_key: cfg.llm.official_key || '',
@@ -5139,6 +5800,7 @@
     const previousMode = cfg.llm.mode;
     const previousAsrProvider = cfg.asr.provider;
     const previousAudio = JSON.stringify(cfg.audio);
+    patch.profile = await prepareProfileForSave(patch.profile.job, patch.profile.resume, patch.profile.syllabus);
     cfg = await api.saveConfig(patch);
     applyTheme(cfg.ui.theme);
     /* 悬浮窗透明度独立保存并立即应用，不跟随主窗。 */
@@ -5160,6 +5822,11 @@
     const asrChanged = cfg.asr.provider !== previousAsrProvider;
     /* 用户主动改识别方式后，旧的“临时切换”提示不再适用。 */
     if (asrChanged) clearAsrRouteNote();
+    /* 音频设置变了（收音中或未收音都算）：旧的预校准不再适用，取消进行中的临时校准。 */
+    if (audioChanged) {
+      pendingCalibration = null;
+      cancelTempCalibration();
+    }
     const asrLabel = cfg.asr.provider === 'llama' ? '本机识别' : (cfg.asr.provider === 'own' ? '自定义识别' : '云端识别');
     if (previousMode !== cfg.llm.mode && audio && audio.listening) {
       await endUsage(true);
@@ -5397,28 +6064,50 @@
   /* ---------- 首次初始化向导 ---------- */
   const OB_STEPS = [
     {
-      title: '先准备识别模型',
-      desc: '第一次只需下载识别模型；也可以先用云端识别，或填自己的识别服务 Key。',
-    },
-    {
-      title: '你的岗位',
-      desc: '选择最接近的岗位，会自动补充对应的高频专业词，让识别更准确。',
-    },
-    {
-      title: '补充个人资料（可选）',
-      desc: '填上岗位，或直接上传简历自动识别，生成的回答会更贴合你的真实经历。',
+      title: '准备语音识别',
+      desc: '推荐本机识别：免费、离线、延迟低。云端识别由平台额度承担成本（约 1.5 元/小时），需要登录账号，每日有额度上限。',
     },
     {
       title: '大模型与账号',
-      desc: '官方接入是默认方案，登录后按使用时长扣费；也可以填自己的大模型 Key，或点「下次再说」先进入主界面。',
+      desc: '官方接入登录即用；也可以填自己的大模型 Key。登录后可以继续检查配置，不会自动关闭引导。',
+    },
+    {
+      title: '岗位与个人资料（可选）',
+      desc: '选择岗位补充识别热词；上传简历或大纲会自动清洗并生成提词精简版，原文只保存在本机。',
+    },
+    {
+      title: '检查并开始',
+      desc: '确认下面的配置。本机识别未就绪也可以先完成，主界面会提示继续下载模型。',
     },
   ];
+
+  function obCloudCostText() {
+    const cap = dailyCapText();
+    return `云端识别约 1.5 元/小时，由平台额度承担（全免期不扣你的使用时长）。每人每日 AI 额度 ${cap}（ASR + LLM 合计），超出后请明天再试或改用本机识别（免费）。`;
+  }
+
+  function obCostNoteText() {
+    const pricing = (cloud && cloud.config && cloud.config.pricing) || {};
+    const freeMode = Boolean(cloud && cloud.config && cloud.config.features && cloud.config.features.free_mode)
+      || Number(pricing.price_per_minute) === 0;
+    const cap = dailyCapText();
+    const parts = [];
+    if (freeMode) {
+      parts.push(`当前全免期：官方接入不扣使用时长，由平台承担成本；每人每日 AI 额度 ${cap}（ASR + LLM 合计）。`);
+    } else {
+      parts.push(`官方接入按实际使用时长扣费（${pricingText()}）；每人每日 AI 额度 ${cap}（ASR + LLM 合计）。`);
+    }
+    parts.push('本机识别免费，建议保持本机识别以节省成本。');
+    return parts.join('');
+  }
 
   let obStep = 1;
   let obProvider = 'llama';
   let obLlmMode = 'official';
   let obJob = '';
   let onboardingInitialized = false;
+  let obLocalDeferred = false;
+  let obPendingFinish = false;
 
   function renderOnboardAssets() {
     const list = $('obAssetList');
@@ -5429,6 +6118,12 @@
     list.classList.toggle('hidden', Boolean(engine && engine.ready));
     $('obCancelDownload').classList.toggle('hidden', !downloadingId);
     $('obProgress').classList.toggle('hidden', !downloadingId);
+    const badge = $('obDownloadBadge');
+    if (badge) {
+      const anyDownloading = Boolean(downloadingId) || assets.items.some((entry) => entry.downloading);
+      badge.classList.toggle('hidden', !anyDownloading);
+      badge.textContent = anyDownloading ? '模型下载中' : '';
+    }
   }
 
   function renderOnboardStatus() {
@@ -5485,6 +6180,81 @@
     $('obLocalFields').classList.toggle('hidden', obProvider !== 'llama');
     $('obCloudFields').classList.toggle('hidden', obProvider !== 'cloud');
     $('obOwnFields').classList.toggle('hidden', obProvider !== 'own');
+    if (obProvider !== 'llama' && $('obLocalChoice')) $('obLocalChoice').classList.add('hidden');
+    if ($('obOfficialCard')) $('obOfficialCard').classList.toggle('hidden', obLlmMode !== 'official' && obProvider !== 'cloud');
+    if ($('obCloudCost')) $('obCloudCost').textContent = obCloudCostText();
+    if ($('obCostNote')) $('obCostNote').textContent = obCostNoteText();
+  }
+
+  function obProviderSummary() {
+    if (obProvider === 'cloud') return '云端识别（平台额度，需要登录）';
+    if (obProvider === 'own') {
+      return obAsrFieldsComplete() ? '自定义识别（已填写）' : '自定义识别（参数未填完整）';
+    }
+    const ready = Boolean(asrState && asrState.available) || Boolean(assets && assets.ready);
+    return ready ? '本机识别（模型已就绪，免费离线）' : '本机识别（模型未就绪，稍后下载）';
+  }
+
+  function obLlmSummary() {
+    if (obLlmMode === 'own') {
+      const model = $('obLlmModel').value.trim();
+      return obLlmFieldsStrict() ? `自定义大模型（${model}）` : '自定义大模型（参数未填完整）';
+    }
+    const logged = Boolean(authState && authState.logged_in);
+    return logged ? `官方接入（已登录 ${authState.email || ''}）` : '官方接入（未登录）';
+  }
+
+  function renderObSummary() {
+    const box = $('obSummary');
+    if (!box) return;
+    const resumeRaw = $('obProfileResume').value || '';
+    const syllabusRaw = $('obProfileSyllabus').value || '';
+    const resumeBrief = pendingProfile.resume_brief || '';
+    const syllabusBrief = pendingProfile.syllabus_brief || '';
+    const profileText = [
+      resumeRaw.trim() ? `简历：原文 ${resumeRaw.length} 字 → 提词精简版 ${resumeBrief.length} 字` : '简历：未填写',
+      syllabusRaw.trim() ? `大纲：原文 ${syllabusRaw.length} 字 → 提词精简版 ${syllabusBrief.length} 字` : '大纲：未填写',
+    ].join('；');
+    const rows = [
+      ['语音识别', obProviderSummary(), 1],
+      ['大模型', obLlmSummary(), 2],
+      ['个人资料', profileText, 3],
+    ];
+    if (obProvider === 'cloud' || obLlmMode === 'official') {
+      const pricing = (cloud && cloud.config && cloud.config.pricing) || {};
+      const freeMode = Boolean(cloud && cloud.config && cloud.config.features && cloud.config.features.free_mode)
+        || Number(pricing.price_per_minute) === 0;
+      rows.push(['平台额度', freeMode
+        ? `全免期：云端识别/官方模型由平台承担，每人每日上限约 ${dailyCapText()}`
+        : `官方模型按 ${pricingText()} 计费；每人每日上限 ${dailyCapText()}`, null]);
+    }
+    box.innerHTML = `<div class="card-title">配置确认</div>` + rows.map(([label, value, step]) => (
+      `<div class="kv"><span>${escapeHtml(label)}</span><code>${escapeHtml(value)}</code>` +
+      (step ? `<button type="button" class="mini" data-goto="${step}">修改</button>` : '') +
+      `</div>`
+    )).join('');
+
+    const warnings = [];
+    if (obProvider === 'llama' && !(Boolean(asrState && asrState.available) || Boolean(assets && assets.ready))) {
+      warnings.push('本机识别模型尚未就绪：完成后主界面会提示下载模型；也可以返回第 1 步改用云端识别。');
+    }
+    if (obProvider === 'cloud' && !(authState && authState.logged_in)) {
+      warnings.push('云端识别需要登录官方账号：请返回第 2 步登录。');
+    }
+    if (obProvider === 'own' && !obAsrFieldsComplete()) {
+      warnings.push('自定义识别参数未填完整：请返回第 1 步补全接口地址、API Key 和模型名。');
+    }
+    if (obLlmMode === 'own' && !obLlmFieldsComplete()) {
+      warnings.push('自定义大模型参数未填完整：请返回第 2 步补全接口地址、API Key 和模型名。');
+    }
+    if (obLlmMode === 'official' && !(authState && authState.logged_in)) {
+      warnings.push('尚未登录官方账号：可以继续完成，但开始听面试前需要先登录。');
+    }
+    const warnBox = $('obSummaryWarn');
+    if (warnBox) {
+      warnBox.classList.toggle('hidden', !warnings.length);
+      if (warnings.length) $('obSummaryWarnText').textContent = warnings.join(' ');
+    }
   }
 
   function obLlmFieldsComplete() {
@@ -5500,8 +6270,9 @@
   }
 
   function updateObNextLabel() {
+    if ($('obCostNote')) $('obCostNote').textContent = obCostNoteText();
     if (obStep !== OB_STEPS.length) return;
-    $('obNext').textContent = obLastReady() ? '完成配置' : '登录 / 注册';
+    $('obNext').textContent = '完成配置';
   }
 
   function obSyncLlmMode() {
@@ -5510,8 +6281,9 @@
     }
     $('obLlmOfficialFields').classList.toggle('hidden', obLlmMode !== 'official');
     $('obLlmOwnFields').classList.toggle('hidden', obLlmMode !== 'own');
-    $('obOfficialCard').classList.toggle('hidden', obLlmMode !== 'official');
+    $('obOfficialCard').classList.toggle('hidden', obLlmMode !== 'official' && obProvider !== 'cloud');
     updateObNextLabel();
+    if (obStep === OB_STEPS.length) renderObSummary();
   }
 
   function obSetJob(job) {
@@ -5541,9 +6313,10 @@
 
     $('obPrev').classList.toggle('hidden', obStep === 1);
     const last = obStep === OB_STEPS.length;
-    $('obNext').textContent = last ? (obLastReady() ? '完成配置' : '登录 / 注册') : '下一步';
-    $('obSkip').textContent = last ? '下次再说' : '稍后再说';
+    $('obNext').textContent = last ? '完成配置' : '下一步';
+    $('obSkip').textContent = '稍后再说';
     renderOnboardAuth();
+    if (last) renderObSummary();
     $('onboarding').querySelector('.sheet-body').scrollTop = 0;
   }
 
@@ -5556,12 +6329,20 @@
     pill.className = 'pill' + (logged ? ' ok' : ' warn');
     pill.textContent = logged ? '已登录' : '未登录';
     summary.textContent = logged
-      ? `${authState.email || '已登录'}，可以开始听面试。`
+      ? `${authState.email || '已登录'}，可以开始听面试并生成回答。`
       : '登录后即可开始听面试并生成回答。';
+    const loginBtn = $('obLoginBtn');
+    if (loginBtn) {
+      loginBtn.textContent = logged ? '切换账号 / 重新登录' : '登录 / 注册';
+      loginBtn.classList.toggle('hidden', logged);
+    }
+    if (obStep === OB_STEPS.length) renderObSummary();
   }
 
   async function openOnboarding() {
     if (!cfg) return;
+    obLocalDeferred = false;
+    obPendingFinish = false;
     obProvider = cfg.asr.provider || 'llama';
     obLlmMode = cfg.llm && cfg.llm.mode === 'own' ? 'own' : 'official';
     $('obAsrBaseUrl').value = cfg.asr.base_url || '';
@@ -5573,8 +6354,11 @@
     $('obProfileJob').value = cfg.profile.job || '';
     $('obProfileResume').value = cfg.profile.resume || '';
     $('obProfileSyllabus').value = cfg.profile.syllabus || '';
+    syncPendingFromConfig(cfg.profile || {});
+    renderProfileBriefUi();
     const matchedJob = Object.keys(HOTWORD_PRESETS).find((key) => (cfg.profile.job || '').includes(key)) || '';
     obSetJob(matchedJob);
+    if (cfg.setup && cfg.setup.done) obStep = OB_STEPS.length;
     obSyncMode();
     obSyncLlmMode();
     obSetStep(obStep);
@@ -5607,12 +6391,14 @@
       const mem = Number(hw.memory_gb) || 0;
       const spec = cores && mem ? `${cores} 线程 / ${mem} GB 内存` : String(hw.summary || '');
       el.textContent = spec ? `你的电脑：${spec}。${hw.reason}。` : String(hw.reason || '');
-      if (hw.tier === 'cloud') {
-        // 低配机器默认帮用户选云端，但仍保留本机选项
-        if (!(assets && assets.ready)) {
-          obProvider = 'cloud';
-          $('asrProvider').value = 'cloud';
-          obSyncMode();
+      /* 低配不再自动切云端：保持本机默认，展示三种选择让用户显式决定。 */
+      const choice = $('obLocalChoice');
+      const localReady = Boolean(assets && assets.ready) || Boolean(asrState && asrState.available);
+      if (choice) {
+        const show = hw.tier === 'cloud' && !localReady && obProvider === 'llama';
+        choice.classList.toggle('hidden', !show);
+        if (show && $('obLocalChoiceText')) {
+          $('obLocalChoiceText').textContent = `${spec ? `当前电脑（${spec}）` : '当前电脑'}可能跑不动大模型，或模型尚未下载。可以下载轻量模型（免费离线），也可以显式改用云端识别（约 1.5 元/小时，由平台额度承担）；选择「稍后配置」会保持本机默认并在主界面提示继续下载。`;
         }
       }
     } catch (err) {
@@ -5626,7 +6412,7 @@
     api.winSet('onboarding', false);
   }
 
-  function onboardingPatch(done) {
+  async function onboardingPatch(done, skipped) {
     const hotwords = hotwordTokens((cfg && cfg.asr && cfg.asr.hotwords) || '');
     for (const word of (HOTWORD_PRESETS[obJob] || [])) {
       if (!hotwords.includes(word)) hotwords.push(word);
@@ -5646,28 +6432,78 @@
       llm.api_key = $('obLlmApiKey').value.trim();
       llm.model = $('obLlmModel').value.trim();
     }
+    const profile = await prepareProfileForSave(
+      $('obProfileJob').value,
+      $('obProfileResume').value,
+      $('obProfileSyllabus').value,
+    );
     return {
-      // 完成初始化后重新展示一次起始页；跳过则直接进入工作界面。
-      setup: { done: Boolean(done), hero_done: !done },
+      // 完成初始化后重新展示一次起始页；跳过则直接进入工作界面，并标记 skipped 方便主界面提示继续配置。
+      setup: { done: Boolean(done), hero_done: !done, skipped: Boolean(skipped) },
       asr,
       llm,
-      profile: {
-        job: $('obProfileJob').value,
-        resume: $('obProfileResume').value,
-        syllabus: $('obProfileSyllabus').value,
-      },
+      profile,
     };
   }
 
+  function obAsrFieldsComplete() {
+    const base = $('obAsrBaseUrl').value.trim();
+    const key = $('obAsrApiKey').value.trim();
+    const model = $('obAsrModel').value.trim();
+    return /^https?:\/\//i.test(base) && Boolean(key) && Boolean(model);
+  }
+
+  function obLlmFieldsStrict() {
+    const base = $('obLlmBaseUrl').value.trim();
+    const key = $('obLlmApiKey').value.trim();
+    const model = $('obLlmModel').value.trim();
+    return /^https?:\/\//i.test(base) && Boolean(key) && Boolean(model);
+  }
+
+  /* 完成前的硬校验：返回错误文案与应跳转的步骤。
+   * 官方模型未登录只是警告（允许先进入，主界面会提示登录），云端识别未登录则阻断。 */
+  function obFinishError() {
+    if (obProvider === 'own' && !obAsrFieldsComplete()) {
+      return { step: 1, message: '自定义识别还差参数：接口地址（http/https）、API Key 和模型名' };
+    }
+    if (obProvider === 'cloud' && !(authState && authState.logged_in)) {
+      return { step: 2, message: '云端识别需要先登录官方账号；请先登录，或改用本机识别/自定义识别' };
+    }
+    if (obLlmMode === 'own' && !obLlmFieldsStrict()) {
+      return { step: 2, message: '自定义大模型还差参数：接口地址（http/https）、API Key 和模型名' };
+    }
+    return null;
+  }
+
   async function finishOnboarding() {
-    if (obLlmMode === 'own' && !obLlmFieldsComplete()) {
-      toast('自定义大模型还差参数：接口地址、API Key 和模型名', true);
-      obSetStep(OB_STEPS.length);
+    const error = obFinishError();
+    if (error) {
+      toast(error.message, true);
+      obSetStep(error.step);
+      if (obProvider === 'cloud' && !(authState && authState.logged_in)) {
+        openAuthGate();
+      }
+      if (error.step === 1) {
+        const id = ['obAsrBaseUrl', 'obAsrApiKey', 'obAsrModel'].find((item) => !$(item).value.trim());
+        if (id && $(id)) $(id).focus();
+      } else if (error.step === 2 && obLlmMode === 'own') {
+        const id = ['obLlmBaseUrl', 'obLlmApiKey', 'obLlmModel'].find((item) => !$(item).value.trim());
+        if (id && $(id)) $(id).focus();
+      }
+      return;
+    }
+    /* 本机识别未就绪：不静默完成、不自动切云端，回到第 1 步展示三选一。 */
+    const localReady = Boolean(asrState && asrState.available) || Boolean(assets && assets.ready);
+    if (obProvider === 'llama' && !localReady && !obLocalDeferred) {
+      obPendingFinish = true;
+      obSetStep(1);
+      if ($('obLocalChoice')) $('obLocalChoice').classList.remove('hidden');
+      toast('本机识别模型还没就绪：请选择下载模型、临时用云端，或点「稍后配置」后先完成', true);
       return;
     }
     let saved = true;
     try {
-      cfg = await api.saveConfig(onboardingPatch(true));
+      cfg = await api.saveConfig(await onboardingPatch(true, false));
       await refreshAll();
     } catch (err) {
       saved = false;
@@ -5686,6 +6522,7 @@
     if (cfg && cfg.asr.provider === 'llama') {
       if (!(assets && assets.ready)) {
         setDot('busy', 'ASR 未就绪');
+        updateNotice();
         return;
       }
       api.warmupAsr().then(async (result) => {
@@ -5701,15 +6538,19 @@
 
   async function skipOnboarding() {
     try {
-      cfg = await api.saveConfig({ setup: { done: true, hero_done: true } });
+      // 跳过也要保存已填的配置，不能丢掉用户在前面步骤做的选择。
+      cfg = await api.saveConfig(await onboardingPatch(true, true));
+      await refreshAll();
     } catch (err) {
       // 保存失败也要退出引导，工作界面本身不受影响。
     }
     closeOnboarding();
     syncIdle();
+    renderSourceBtn();
+    renderUserCard();
     setDot('', '待启动');
     updateNotice();
-    toast('已跳过，随时可以在设置里继续配置');
+    toast('已保存当前配置并跳过，随时可以在设置里继续配置');
   }
 
   function bindOnboarding() {
@@ -5717,43 +6558,85 @@
     onboardingInitialized = true;
 
     $('btnCloseOnboarding').addEventListener('click', () => {
-      // 最后一步关闭等同于跳过登录：前面步骤的配置照常保存。
-      if (obStep === OB_STEPS.length) finishOnboarding();
-      else skipOnboarding();
+      // 关闭等同「稍后再说」：保存已填配置，标记 skipped，主界面提示继续配置。
+      skipOnboarding();
     });
     $('obSkip').addEventListener('click', () => {
-      // 最后一步的「下次再说」只跳过登录，前面步骤的配置照常保存。
-      if (obStep === OB_STEPS.length) finishOnboarding();
-      else skipOnboarding();
+      skipOnboarding();
     });
     $('obPrev').addEventListener('click', () => obSetStep(obStep - 1));
     $('obNext').addEventListener('click', () => {
       if (obStep < OB_STEPS.length) {
+        const focusEmpty = (ids) => {
+          const id = ids.find((item) => !$(item).value.trim());
+          if (id && $(id)) $(id).focus();
+        };
+        if (obStep === 1 && obProvider === 'own' && !obAsrFieldsComplete()) {
+          toast('自定义识别还差参数：接口地址（http/https）、API Key 和模型名', true);
+          focusEmpty(['obAsrBaseUrl', 'obAsrApiKey', 'obAsrModel']);
+          return;
+        }
+        if (obStep === 2 && obLlmMode === 'own' && !obLlmFieldsStrict()) {
+          toast('自定义大模型还差参数：接口地址（http/https）、API Key 和模型名', true);
+          focusEmpty(['obLlmBaseUrl', 'obLlmApiKey', 'obLlmModel']);
+          return;
+        }
         obSetStep(obStep + 1);
         return;
       }
-      // 最后一步：自带 Key 填完整即可完成；官方接入需要先登录。
-      if (obLlmMode === 'own') {
-        if (!obLlmFieldsComplete()) {
-          toast('自定义大模型还差参数：接口地址、API Key 和模型名', true);
-          return;
-        }
-        finishOnboarding();
-        return;
-      }
-      if (hasAccess()) {
-        finishOnboarding();
-        return;
-      }
-      openAuthGate();
+      finishOnboarding();
     });
 
-    $('obAsrMode').addEventListener('click', (event) => {
+    $('obAsrMode').addEventListener('click', async (event) => {
       const seg = event.target.closest('.seg');
       if (!seg) return;
-      obProvider = seg.dataset.provider;
+      const next = seg.dataset.provider;
+      if (next === 'cloud' && obProvider !== 'cloud') {
+        const ok = await askConfirm(
+          `云端识别约 1.5 元/小时，由平台额度承担，每人每日 AI 额度 ${dailyCapText()}；本机识别免费。确定改用云端识别吗？`,
+          '改用云端',
+        );
+        if (!ok) return;
+      }
+      obProvider = next;
       obSyncMode();
     });
+
+    $('obChoiceDownload').addEventListener('click', () => {
+      obProvider = 'llama';
+      obSyncMode();
+      if ($('obAssetList')) $('obAssetList').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      tierAction();
+    });
+    $('obChoiceCloud').addEventListener('click', async () => {
+      const ok = await askConfirm(
+        `云端识别约 1.5 元/小时，由平台额度承担，每人每日 AI 额度 ${dailyCapText()}。确定改用云端识别吗？`,
+        '临时用云端',
+      );
+      if (!ok) return;
+      obProvider = 'cloud';
+      obSyncMode();
+      if (!(authState && authState.logged_in)) toast('云端识别需要登录官方账号，下一步请完成登录');
+    });
+    $('obChoiceLater').addEventListener('click', () => {
+      obProvider = 'llama';
+      obLocalDeferred = true;
+      $('obLocalChoice').classList.add('hidden');
+      obSyncMode();
+      if (obPendingFinish) {
+        obPendingFinish = false;
+        finishOnboarding();
+        return;
+      }
+      toast('已保持本机识别；完成后主界面会提示继续下载模型');
+    });
+    if ($('obSummary')) {
+      $('obSummary').addEventListener('click', (event) => {
+        const btn = event.target.closest('button[data-goto]');
+        if (!btn) return;
+        obSetStep(Number(btn.dataset.goto) || 1);
+      });
+    }
 
     $('obLlmMode').addEventListener('click', (event) => {
       const seg = event.target.closest('.seg');
@@ -5761,6 +6644,7 @@
       obLlmMode = seg.dataset.mode === 'own' ? 'own' : 'official';
       obSyncLlmMode();
     });
+    if ($('obLoginBtn')) $('obLoginBtn').addEventListener('click', () => openAuthGate());
     for (const id of ['obLlmBaseUrl', 'obLlmApiKey', 'obLlmModel']) {
       $(id).addEventListener('input', updateObNextLabel);
     }
@@ -5930,6 +6814,15 @@
     $('llmAnswerDetail').addEventListener('change', saveAnswerDetail);
     $('llmAnswerOral').addEventListener('change', saveAnswerOral);
 
+    $('llmAnswerStyle').addEventListener('click', (event) => {
+      const seg = event.target.closest('.seg');
+      if (seg) saveAnswerStyle(seg.dataset.style);
+    });
+    $('answerStyleSwitch').addEventListener('click', (event) => {
+      const pill = event.target.closest('.style-pill');
+      if (pill) saveAnswerStyle(pill.dataset.style);
+    });
+
     $('llmMode').addEventListener('click', (event) => {
       const seg = event.target.closest('.seg');
       if (!seg) return;
@@ -5956,9 +6849,18 @@
       }
     });
 
-    $('asrMode').addEventListener('click', (event) => {
+    $('asrMode').addEventListener('click', async (event) => {
       const seg = event.target.closest('.seg');
-      if (seg) setProvider(seg.dataset.provider);
+      if (!seg) return;
+      const next = seg.dataset.provider;
+      if (next === 'cloud' && $('asrProvider').value !== 'cloud') {
+        const ok = await askConfirm(
+          `云端识别约 1.5 元/小时，由平台额度承担，每人每日 AI 额度 ${dailyCapText()}；本机识别免费。确定切换到云端识别吗？`,
+          '切换云端',
+        );
+        if (!ok) return;
+      }
+      setProvider(next);
     });
 
     $('btnDownloadAll').addEventListener('click', tierAction);
@@ -6124,8 +7026,26 @@
         authLogin('login');
       });
     }
-    bindCharCount('profileResume', 'resumeHint', 20000);
-    bindCharCount('profileSyllabus', 'syllabusHint', 20000);
+    for (const id of ['profileResume', 'profileSyllabus', 'obProfileResume', 'obProfileSyllabus']) {
+      const el = $(id);
+      if (!el) continue;
+      el.addEventListener('input', () => {
+        const mirror = {
+          profileResume: 'obProfileResume',
+          obProfileResume: 'profileResume',
+          profileSyllabus: 'obProfileSyllabus',
+          obProfileSyllabus: 'profileSyllabus',
+        }[id];
+        if (mirror && $(mirror) && $(mirror).value !== el.value) $(mirror).value = el.value;
+        markProfileDirty(id);
+      });
+    }
+    for (const [id, kind] of [['btnAiResume', 'resume'], ['btnAiSyllabus', 'syllabus']]) {
+      if ($(id)) $(id).addEventListener('click', () => aiRefineProfile(kind));
+    }
+    for (const [id, kind] of [['btnRebuildResume', 'resume'], ['btnRebuildSyllabus', 'syllabus']]) {
+      if ($(id)) $(id).addEventListener('click', () => rebuildProfileBrief(kind));
+    }
     $('btnTestMic').addEventListener('click', testMic);
     $('authCode').addEventListener('keydown', (event) => {
       if (event.key !== 'Enter') return;
@@ -6243,10 +7163,15 @@
       return;
     }
     applyTheme(cfg.ui.theme);
+    /* 校准结果只存内存（见 1551 行说明）：不持久化、也不在启动时恢复，每次启动按需重新校准。 */
     /* 恢复上次停留的模式；笔试模式不弹面试起始页。 */
     appMode = cfg.ui && cfg.ui.mode === 'written' ? 'written' : 'interview';
     paintMode(appMode);
     renderHotkeyInputs();
+    /* 启动即同步探测台按钮态：校准按钮只对有麦克风的音源有意义。 */
+    probeButtonState();
+    /* 启动即同步回答风格高亮：不打开设置也要让快捷切换按钮有选中态。 */
+    syncAnswerStyleUi();
     audio = new window.InterviewAudio({
       onSegment: handleSegment,
       onSegmentDebug: (info) => logDiag('SEG', info),
@@ -6254,6 +7179,8 @@
         levelBar.style.width = `${(level * 100).toFixed(0)}%`;
         noteSoundLevel(level);
       },
+      onMeter: handleMainMeter,
+      onBoundary: handleMainBoundary,
       onState: applyAudioState,
     });
     updateAsrMeta();
@@ -6269,6 +7196,10 @@
     $('btnIdleSource').addEventListener('click', toggleSource);
     $('btnIdleAuto').addEventListener('click', toggleAutoAnswer);
     $('btnSource').addEventListener('click', toggleSource);
+    $('btnCalibrate').addEventListener('click', calibrateMic);
+    $('btnProbeStart').addEventListener('click', startProbe);
+    $('btnProbeStop').addEventListener('click', stopProbe);
+    $('btnProbeCalib').addEventListener('click', probeCalibrate);
     $('btnProtect').addEventListener('click', toggleContentProtect);
     $('btnAutoAnswer').addEventListener('click', toggleAutoAnswer);
     $('btnClear').addEventListener('click', clearAll);
@@ -6300,7 +7231,7 @@
         if (settings && !settings.classList.contains('hidden')) refreshAudioDevices();
       });
     }
-    $('btnRegen').addEventListener('click', () => ask(currentQuestion, activeQid, { focus: true }));
+    $('btnRegen').addEventListener('click', () => ask(currentQuestion, activeQid, { focus: true, answerMode: 'regenerate' }));
     $('btnStop').addEventListener('click', stopAnswer);
     $('btnDelQ').addEventListener('click', deleteQuestion);
     $('btnEditQ').addEventListener('click', editQuestion);

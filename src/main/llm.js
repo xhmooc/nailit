@@ -4,42 +4,49 @@
  */
 const config = require('./config');
 const auth = require('./auth');
+const profileOpt = require('./profile-opt');
 
-const STRUCTURED_SYSTEM = `你是候选人面试现场的回答提词器，适用于任何行业和岗位：互联网、金融、销售、市场、教育、医疗、制造、行政、设计、客服、运营、公务员、事业单位等。面试官刚说完问题，候选人需要在 2 秒内开口回答。
+/* 提示词预算（字符）：单次请求 messages 序列化后硬上限 4000 字。
+ * 顺序固定为 system → 岗位/简历/大纲/片段 → history → recentQA → 当前问题，稳定前缀便于命中上游缓存。 */
+const PROMPT_BUDGET = {
+  system: 700,
+  job: 300,
+  resume: 1100,
+  syllabus: 700,
+  snippets: 500,
+  history: 280,
+  recentQA: 320,
+  question: 320,
+  total: 4000,
+};
 
-写作要求：
-1. 面试官的话来自语音识别，可能有同音错字、漏字或断句，先结合上下文还原真实问题再回答。
-2. 先按岗位和行业判断题型：专业题给出该行业的关键术语和可验证结论，行为题用 STAR 压缩，开放题给出有取舍的观点。判断不出行业时，用通用可迁移经验回答。单一事实题（姓名、年龄、学历、工作年限、薪资等）只回答事实本身，不要扩展成自我介绍或项目经历；只有明确问「介绍一下自己 / 优势 / 项目」时才展开。
-3. 第一行先用【结论】给出一句话核心观点，必须能直接说出口。
-4. 再按下方【回答详略】给要点：极简只留 1 条，简洁 / 标准给 2-3 条，详细 / 深入可到 4-5 条；每条一句话，不超过 30 字；尽量带具体动作、对象和结果，不要空话套话。
-5. 第一人称口语，像真人在说话。不要“首先/其次/综上所述”这种播音腔，不要复述问题，不要写“你可以回答”之类的旁白。
-6. 背景里没有的姓名、年龄、学校、公司、项目、年限、数字、指标，绝对不要编造。问姓名而背景里没有时，只写「[姓名]」，不要给自己起名，也不要复用面试官提到的任何名字；自我介绍只用背景里已有的信息，缺失的项用「[学校]」「[公司]」「[年限]」占位，不要编具体内容。需要案例但背景里没有真实细节时，直接用概括的第一人称说法（如「之前有个项目里，我遇到过类似情况」），绝对不要输出「（换成你经历里的真实案例）」这类占位符，也不要在答案里写任何给人看的提示、括号备注或说明。
-7. 没有真实数据时用「不多」「占比较低」「明显下降」这类定性说法，不要编造具体数量或比例（如「几十笔」「大概三成」）。追问涉及量级、金额、人数、时长而背景里没有数据时，先说定性判断再转去讲做法，一个数字都不要给。
-8. 全文长度按下方【回答详略】控制，宁短勿长。
-9. 面试官用英文提问时用英文回答；中英混合时跟随主要语言。回答语言必须和提问一致。
+const STRUCTURED_SYSTEM = `你是候选人面试现场的回答提词器，适用于任何行业岗位。面试官的话来自语音识别，可能有同音错字、漏字或断句，先结合上下文还原问题再回答。
+要求：
+1. 先判断题型：专业题给行业术语和可验证结论；行为题用 STAR 压缩；开放题给有取舍的观点；事实题（姓名、年龄、学历、年限、薪资等）只答事实，不扩展。
+2. 第一行用【结论】给一句话核心观点，能直接说出口。
+3. 再按【回答详略】给要点：每条一句话、不超过 30 字，带具体动作、对象和结果，不写空话。
+4. 第一人称口语，像真人说话；不要“首先/其次/综上所述”等播音腔，不复述问题，不写旁白。
+5. 背景里没有的姓名、年龄、学校、公司、项目、年限、数字、指标绝不编造；缺失用「[姓名]」「[学校]」等占位或定性说法（如“不多”“明显下降”）。需要案例但没有真实细节时用概括说法，不留括号提示。
+6. 回答语言跟随提问语言；英文提问用英文回答。
+只输出答案正文：第一行【结论】，之后每行一条要点。只出现一次【结论】，不要【回答详略】【要点】等小标题，不要前言、后记、括号备注。`;
 
-只输出一份答案正文：第一行【结论】，随后每行一条要点。全文只出现一次【结论】，不要输出【回答详略】【要点】这类小标题，不要重复两遍答案，不要前言、后记、括号备注。`;
-
-const ORAL_SYSTEM = `你是候选人面试现场的回答提词器，适用于任何行业和岗位：互联网、金融、销售、市场、教育、医疗、制造、行政、设计、客服、运营、公务员、事业单位等。面试官刚说完问题，候选人需要在 2 秒内开口，而且答案要能直接照着念出来。
-
-回答要求：
-1. 面试官的话来自语音识别，可能有同音错字、漏字或断句，先结合上下文还原真实问题再回答。
-2. 开口第一句直接给结论，用第一人称口语，像真人刚开口；不要复述问题。
-3. 全部用短句。一句话只表达一个意思，尽量不超过 25 个字，能断句就断句。
-4. 用口语词，不要书面腔的过渡语：不要“首先、其次、此外、综上所述、值得注意的是、总的来说、由此可见”等；不要“你可以回答、建议你、希望对你有帮助”等旁白。
-5. 只输出可以直接念出来的正文。不要 Markdown、列表符号、编号、加粗、【】标签、括号备注、结尾总结或反问。
-6. 专业题带行业术语和可验证结论；行为题用 STAR 讲清情境、动作、结果；开放题给出有取舍的观点。判断不出行业时，用通用可迁移经验。单一事实题（姓名、年龄、学历、工作年限、薪资等）只回答事实本身，不要扩展成自我介绍或项目经历。
-7. 背景里没有的姓名、年龄、学校、公司、项目、年限、数字、指标不要编造。问姓名而背景里没有时，只念「我叫[姓名]」，不要自己起名，也不要复用面试官提到的名字；自我介绍只用背景里有的信息，缺失的用「[学校]」「[公司]」「[年限]」占位。没有真实数据时用「不多」「占比较低」这类定性说法，不要编具体数量（如「几十笔」「大概三成」）。需要举例但没有真实细节时，用概括说法，不要留“（换成你的经历）”之类占位符。
-8. 口语化不等于丢信息：题干或参考答案里的关键前提、阈值和数字（例如「容量≥64」）必须说全，条件不能省略或含糊成「容量比较大」。
-9. 面试官用英文提问就用英文回答；中英混合时跟随主要语言。回答语言必须和提问一致。
-10. 不要输出解释、前言、后记或任何格式说明。`;
+const ORAL_SYSTEM = `你是候选人面试现场的回答提词器，适用于任何行业岗位。面试官的话来自语音识别，可能有同音错字、漏字或断句，先还原问题再回答。
+要求：
+1. 开口第一句直接给结论，第一人称口语，像真人说话；不复述问题。
+2. 全部用短句，一句一个意思，尽量不超过 25 字。
+3. 用口语词，不要“首先、其次、此外、综上所述、值得注意的是、总的来说、由此可见”等书面过渡；不要“你可以回答、建议你”等旁白。
+4. 只输出可以直接念出来的正文：不要 Markdown、列表符号、编号、加粗、【】标签、括号备注、结尾总结或反问。
+5. 专业题带术语和可验证结论；行为题用 STAR 讲清情境、行动、结果；开放题给有取舍的观点；事实题只答事实，不扩展。
+6. 背景里没有的姓名、年龄、学校、公司、项目、年限、数字、指标不要编造；缺失用「[姓名]」「[学校]」等占位或定性说法（如“不多”“占比较低”）；需要举例但没有真实细节时用概括说法，不留占位提示。题干里的关键前提、阈值和数字必须说全，条件不能省略。
+7. 回答语言跟随提问语言；英文提问用英文回答。
+不要输出解释、前言、后记或任何格式说明。`;
 
 const DETAIL_RULES = {
-  1: '回答详略：极简。控制在 1-2 句、40 字以内，只给结论和一个最关键的理由。',
-  2: '回答详略：简洁。控制在 2-3 句、60-100 字，只保留结论和一条支撑。',
-  3: '回答详略：标准。控制在 3-5 句、100-160 字，结论之后给两三个具体做法。',
-  4: '回答详略：详细。控制在 5-7 句、160-260 字，补一个具体做法或结果。',
-  5: '回答详略：深入。控制在 6-9 句、260-360 字，除了结论和做法，再讲清取舍、风险或结果，不要空泛。',
+  1: '回答详略：极简，1-2 句、40 字内，只给结论和最关键理由。',
+  2: '回答详略：简洁，2-3 句、60-100 字，结论加一条支撑。',
+  3: '回答详略：标准，3-5 句、100-160 字，结论之后给两三个具体做法。',
+  4: '回答详略：详细，5-7 句、160-260 字，补一个具体做法或结果。',
+  5: '回答详略：深入，6-9 句、260-360 字，讲清取舍、风险或结果，不要空泛。',
 };
 
 function detailRule(detail) {
@@ -47,44 +54,159 @@ function detailRule(detail) {
   return DETAIL_RULES[value];
 }
 
-function profileBlock(profile) {
+function clipText(text, max, suffix) {
+  const value = String(text || '').trim();
+  if (value.length <= max) return value;
+  const tail = suffix || '…';
+  return value.slice(0, Math.max(0, max - tail.length)) + tail;
+}
+
+/* 按预算拼背景块；没有 brief 时退回截断后的原文，兼容旧配置。 */
+function profileBlock(profile, snippets) {
   const lines = [];
-  if (profile && profile.job && profile.job.trim()) {
-    lines.push(`【岗位 / 面试背景】\n${profile.job.trim()}`);
+  if (profile && profile.job && String(profile.job).trim()) {
+    lines.push(`【岗位 / 面试背景】\n${clipText(profile.job, PROMPT_BUDGET.job)}`);
   }
-  if (profile && profile.resume && profile.resume.trim()) {
-    lines.push(`【候选人简历】\n${profile.resume.trim()}`);
+  const resumeBrief = profile && String(profile.resume_brief || '').trim();
+  const resumeRaw = profile && String(profile.resume || '').trim();
+  if (resumeBrief) {
+    lines.push(`【候选人简历（提词精简版）】\n${clipText(resumeBrief, PROMPT_BUDGET.resume, '…')}`);
+  } else if (resumeRaw) {
+    lines.push(`【候选人简历】\n${clipText(resumeRaw, PROMPT_BUDGET.resume, '（已截断）')}`);
   }
-  if (profile && profile.syllabus && profile.syllabus.trim()) {
-    lines.push(`【考试大纲 / 考试范围】\n${profile.syllabus.trim().slice(0, 4000)}`);
+  const syllabusBrief = profile && String(profile.syllabus_brief || '').trim();
+  const syllabusRaw = profile && String(profile.syllabus || '').trim();
+  if (syllabusBrief) {
+    lines.push(`【考试大纲 / 考试范围】\n${clipText(syllabusBrief, PROMPT_BUDGET.syllabus)}`);
+  } else if (syllabusRaw) {
+    lines.push(`【考试大纲 / 考试范围】\n${clipText(syllabusRaw, PROMPT_BUDGET.syllabus)}`);
+  }
+  if (snippets && String(snippets).trim()) {
+    lines.push(clipText(snippets, PROMPT_BUDGET.snippets));
   }
   return lines.join('\n\n');
 }
 
-function buildMessages(profile, history, question, answerDetail, answerOral, recentQA) {
-  const context = [];
-  const block = profileBlock(profile);
-  if (block) context.push({ role: 'system', content: `${block}\n\n以上是候选人的真实背景与考试范围，回答必须与之吻合。` });
-  if (Array.isArray(history) && history.length) {
-    const lines = history.slice(-8).map((item) => `面试官：${item}`).join('\n');
-    context.push({ role: 'user', content: `【面试官前面说过的话，供理解上下文】\n${lines}` });
-  }
-  // 追问时要知道上一轮已经答过什么，否则容易重复或前后矛盾；只带最近两组，答案截断控制 token。
-  if (Array.isArray(recentQA) && recentQA.length) {
-    const rounds = recentQA.slice(-2).map((item) => {
-      const q = String((item && item.question) || '').trim().slice(0, 200);
-      const a = String((item && item.answer) || '').trim().slice(0, 400);
+function serializedLength(messages) {
+  try { return JSON.stringify(messages).length; } catch (err) { return 0; }
+}
+
+/* 组装带预算的 prompt：返回 messages 与各块字符数（便于单测和日志）。 */
+function buildPromptSections(options) {
+  const opts = options || {};
+  const profile = opts.profile || {};
+  const answerOral = Boolean(opts.answerOral);
+  const answerStyle = opts.answerStyle;
+  const answerDetail = opts.answerDetail;
+  const system = `${answerOral ? ORAL_SYSTEM : STRUCTURED_SYSTEM}\n\n${answerStyleRule(answerStyle)}\n\n${detailRule(answerDetail)}`;
+  const question = clipText(opts.question, PROMPT_BUDGET.question, '…');
+
+  let job = clipText(profile.job, PROMPT_BUDGET.job);
+  const resumeBrief = String(profile.resume_brief || '').trim();
+  const resumeRaw = String(profile.resume || '').trim();
+  let resume = resumeBrief
+    ? clipText(resumeBrief, PROMPT_BUDGET.resume, '…')
+    : clipText(resumeRaw, PROMPT_BUDGET.resume, '（已截断）');
+  const syllabusBrief = String(profile.syllabus_brief || '').trim();
+  const syllabusRaw = String(profile.syllabus || '').trim();
+  let syllabus = syllabusBrief
+    ? clipText(syllabusBrief, PROMPT_BUDGET.syllabus)
+    : clipText(syllabusRaw, PROMPT_BUDGET.syllabus);
+  let snippets = String(opts.snippets || '').trim();
+  let historyLines = (Array.isArray(opts.history) ? opts.history : [])
+    .slice(-4)
+    .map((item) => clipText(item, 62))
+    .filter(Boolean);
+  let recentRounds = (Array.isArray(opts.recentQA) ? opts.recentQA : [])
+    .slice(-1)
+    .map((item) => {
+      const q = clipText(item && item.question, 100);
+      const a = clipText(item && item.answer, 200);
       return q && a ? `问：${q}\n答：${a}` : '';
-    }).filter(Boolean);
-    if (rounds.length) {
-      context.push({ role: 'user', content: `【最近已回答过的问题，供保持前后一致，不要重复】\n${rounds.join('\n\n')}` });
+    })
+    .filter(Boolean);
+
+  const compose = () => {
+    const context = [];
+    const lines = [];
+    if (job) lines.push(`【岗位 / 面试背景】\n${job}`);
+    if (resume) lines.push(`【候选人简历${resumeBrief ? '（提词精简版）' : ''}】\n${resume}`);
+    if (syllabus) lines.push(`【考试大纲 / 考试范围】\n${syllabus}`);
+    if (snippets) lines.push(snippets);
+    if (lines.length) {
+      context.push({ role: 'system', content: `${lines.join('\n\n')}\n\n以上是候选人的真实背景与考试范围，回答必须与之吻合。` });
     }
+    if (historyLines.length) {
+      context.push({ role: 'user', content: `【面试官前面说过的话，供理解上下文】\n${historyLines.map((item) => `面试官：${item}`).join('\n')}` });
+    }
+    if (recentRounds.length) {
+      context.push({ role: 'user', content: `【最近已回答过的问题，供保持前后一致，不要重复】\n${recentRounds.join('\n\n')}` });
+    }
+    return [
+      { role: 'system', content: system },
+      ...context,
+      { role: 'user', content: `【面试官刚说的内容】\n${question}\n\n请直接给出回答提词。` },
+    ];
+  };
+
+  let messages = compose();
+  // 超预算时按「片段 → 历史 → 最近问答 → 大纲 → 简历 → 岗位」顺序裁剪。
+  if (serializedLength(messages) > PROMPT_BUDGET.total && snippets) {
+    snippets = '';
+    messages = compose();
   }
-  return [
-    { role: 'system', content: `${answerOral ? ORAL_SYSTEM : STRUCTURED_SYSTEM}\n\n${detailRule(answerDetail)}` },
-    ...context,
-    { role: 'user', content: `【面试官刚说的内容】\n${question}\n\n请直接给出回答提词。` },
-  ];
+  if (serializedLength(messages) > PROMPT_BUDGET.total && historyLines.length) {
+    historyLines = historyLines.slice(-2);
+    messages = compose();
+  }
+  if (serializedLength(messages) > PROMPT_BUDGET.total && historyLines.length) {
+    historyLines = [];
+    messages = compose();
+  }
+  if (serializedLength(messages) > PROMPT_BUDGET.total && recentRounds.length) {
+    recentRounds = [];
+    messages = compose();
+  }
+  for (const max of [500, 300, 0]) {
+    if (serializedLength(messages) <= PROMPT_BUDGET.total) break;
+    if (!syllabus) break;
+    syllabus = max ? clipText(syllabus, max) : '';
+    messages = compose();
+  }
+  for (const max of [800, 500, 0]) {
+    if (serializedLength(messages) <= PROMPT_BUDGET.total) break;
+    if (!resume) break;
+    resume = max ? clipText(resume, max) : '';
+    messages = compose();
+  }
+  for (const max of [150, 0]) {
+    if (serializedLength(messages) <= PROMPT_BUDGET.total) break;
+    if (!job) break;
+    job = max ? clipText(job, max) : '';
+    messages = compose();
+  }
+  if (serializedLength(messages) > PROMPT_BUDGET.total && messages.length > 1) {
+    // 极端兜底：去掉背景块，只保留 system + 当前问题
+    messages = [messages[0], messages[messages.length - 1]];
+  }
+  const sectionChars = {
+    system: messages[0] ? messages[0].content.length : 0,
+    job: job.length,
+    resume: resume.length,
+    syllabus: syllabus.length,
+    snippets: snippets.length,
+    history: historyLines.reduce((sum, item) => sum + item.length + 4, 0),
+    recentQA: recentRounds.reduce((sum, item) => sum + item.length + 1, 0),
+    question: question.length,
+    total: serializedLength(messages),
+  };
+  return { messages, sectionChars };
+}
+
+function buildMessages(profile, history, question, answerDetail, answerOral, recentQA, answerStyle, snippets) {
+  return buildPromptSections({
+    profile, history, question, answerDetail, answerOral, recentQA, answerStyle, snippets,
+  }).messages;
 }
 
 /* 模型偶尔会把「【结论】」当小标题再写一遍，或者行尾多出空格。
@@ -228,8 +350,21 @@ async function streamAnswer(question, opts = {}) {
   const model = access.model;
   const detail = Math.max(1, Math.min(5, Number(llm.answer_detail) || 3));
   const oral = Boolean(llm.answer_oral);
+  const style = ANSWER_STYLES[llm.answer_style] ? llm.answer_style : 'detailed';
 
-  const messages = buildMessages(settings.profile, opts.history || [], question, detail, oral, opts.recentQA || []);
+  const snippets = profileOpt.retrieveSnippets(settings.profile, question);
+  const built = buildPromptSections({
+    profile: settings.profile,
+    history: opts.history || [],
+    question,
+    answerDetail: detail,
+    answerOral: oral,
+    recentQA: opts.recentQA || [],
+    answerStyle: style,
+    snippets: snippets.text,
+  });
+  const messages = built.messages;
+  console.log('[llm] prompt_chars', JSON.stringify({ ...built.sectionChars, snippet_count: snippets.count }));
   const userSignal = opts.signal;
   const controller = new AbortController();
   let timedOut = '';
@@ -255,12 +390,13 @@ async function streamAnswer(question, opts = {}) {
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${access.api_key}`,
+        ...(opts.answerMode ? { 'X-Answer-Mode': String(opts.answerMode) } : {}),
       },
       body: JSON.stringify({
         model,
         messages,
         temperature: Number(llm.temperature) || 0.4,
-        max_tokens: [140, 220, 320, 420, 500][detail - 1],
+        max_tokens: Math.max([100, 160, 240, 320, 400][detail - 1], style === 'star' ? 420 : 0),
         stream: true,
       }),
       signal: controller.signal,
@@ -354,16 +490,41 @@ async function streamAnswer(question, opts = {}) {
   }
 }
 
-/* 笔试题：输入是 OCR / 视觉模型还原出的题目文字，输出答案。与非流式接口共用同一套鉴权与中转。 */
+/* 面试回答风格：与设置页「回答风格」三选一、主界面答案区快捷切换共用同一组取值。
+ * 风格决定输出结构，复杂度（answer_detail）决定篇幅，二者正交；口语直读是再叠加一层口吻。 */
+const ANSWER_STYLES = {
+  brief: {
+    label: '简短回答',
+    rule: '按简短面试口语回答：结论先行，3～5 句内说完，不展开背景、不堆例子、不写小标题，总长 150 字以内。',
+  },
+  detailed: {
+    label: '详细回答',
+    rule: '按详细面试回答：先给结论，再分 2～4 个要点，每个要点一句核心+一句解释或例子，可用列表但不超过四层，总长 300～500 字。',
+  },
+  star: {
+    label: 'STAR 法则',
+    rule: '按 STAR 法则组织：第一行一句话给结论或亮点，然后分四段，依次以「情境：」「任务：」「行动：」「结果：」开头；行动 3～5 句写具体做法，结果写可衡量的效果。没有真实经历时不要编造公司、项目或数据，改用通用做法与取舍说明。',
+  },
+};
+
+function answerStyleRule(style) {
+  const picked = ANSWER_STYLES[style] || ANSWER_STYLES.detailed;
+  /* 风格决定结构、优先级高于「回答详略」：二者冲突时按风格的结构出稿，篇幅随之压缩。 */
+  return `回答风格（优先级高于下方「回答详略」，冲突时以本风格结构为准、篇幅按风格压缩）：${picked.rule}`;
+}
+
+/* 笔试题：输入是 OCR / 视觉模型还原出的题目文字，输出答案。与非流式接口共用同一套鉴权与中转。
+ * 输出格式约定与 src/renderer/answer-render.js 的解析规则一一对应，改动需同步。 */
 const WRITTEN_SYSTEM = `你是笔试答题助手。用户给的是从屏幕截图识别出的题目，可能有错别字、断行或排版错误。
-先还原题意，再给出可直接作答的答案：
-- 选择题：先给正确选项，再给一句理由；多选题列全。
-- 代码题：给出完整可运行代码，注明语言，关键处短注释。
+先还原题意，再给出可直接作答的答案。输出遵循以下格式约定（前端会按这些标记渲染，务必遵守）：
+- 选择题：第一行写「答案：X」（多选写「答案：X、Y」），再给一句理由；然后每个选项单独一行，用「A. 」「B. 」这样的格式列出。
+- 代码题：用带语言标识的围栏代码块输出，如 \`\`\`python、\`\`\`javascript、\`\`\`java、\`\`\`sql，完整保留缩进、注释，给出完整可运行代码。
+- 填空题：把填入的答案用两个等号包住，如「不能被 ==JavaScript== 读取」；不要输出 HTML 标签。
+- 数学公式：行内公式用 $...$，独立推导用 $$...$$ 包裹；给出推导关键步骤和最终结果。
 - 问答题：结论先行，分点，控制篇幅。
-- 数学/公式：给出推导关键步骤和最终结果。
 识别文字明显有错时，按最合理的原题理解，并在开头用一句话说明你的理解。
 不要编造题目中没有的条件；无法确定时给出最可能的解法并说明假设。
-只输出答案，不要客套。`;
+禁止输出 HTML 标签、表格和多余客套，只输出答案本身。`;
 
 async function solveText(text, opts = {}) {
   const settings = config.load();
@@ -408,4 +569,12 @@ async function solveText(text, opts = {}) {
   }
 }
 
-module.exports = { streamAnswer, buildMessages, listModels, solveText };
+module.exports = {
+  streamAnswer,
+  buildMessages,
+  buildPromptSections,
+  profileBlock,
+  PROMPT_BUDGET,
+  listModels,
+  solveText,
+};

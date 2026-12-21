@@ -6,6 +6,7 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const profileOpt = require('./profile-opt');
 
 const TEXT_EXT = new Set(['.txt', '.md', '.markdown', '.csv']);
 const MAX_SIZE = 20 * 1024 * 1024;
@@ -190,7 +191,7 @@ async function parsePdf(buffer) {
 }
 
 function finalizeText(text) {
-  const clean = normalizeText(text);
+  const clean = profileOpt.normalizeImportText(text);
   if (clean.length < 20) throw new Error('没有从文件里读取出有效文字，请换一份文件或直接粘贴');
   return clean.slice(0, MAX_CHARS);
 }
