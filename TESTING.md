@@ -10,7 +10,7 @@
 | --- | --- |
 | 系统 | Windows 10.0.26200（Win11）x64 |
 | 运行时 | Electron 33.4.11（`electron-builder` 26.18.0） |
-| 安装包 | `应声面试-0.3.0-setup.exe` / `-portable.exe` |
+| 安装包 | `Nailit-0.3.0-setup.exe` / `Nailit-0.3.0-portable.exe` |
 | 采音采样率 | 采集跟随设备（常见 48kHz），内部统一重采样到 **16kHz** 单声道 |
 | 分析帧长 | 约 **32ms**（`2^round(log2(rate*0.032))`，16k 下 512 点） |
 | 本地 ASR 线程 | `max(1, min(4, 逻辑核/2))`，上下文 `-c 8192`，`--parallel 1` |
@@ -22,7 +22,7 @@
 
 ```powershell
 $env:ICP_TEST = "D:\tmp\icp-test"
-& "D:\Projects\interview-copilot-pro\release\win-unpacked\应声面试.exe" --user-data-dir="$env:ICP_TEST"
+& "D:\Projects\interview-copilot-pro\release\win-unpacked\Nailit.exe" --user-data-dir="$env:ICP_TEST"
 ```
 
 `--user-data-dir` 下会生成 `config.json`、`runtime\`（引擎/模型）、`logs\`。删掉整个目录即可重置。不要用日常账号跑计费用例。

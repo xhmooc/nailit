@@ -10,7 +10,7 @@ $electron = Join-Path $root 'node_modules\electron\dist\electron.exe'
 if (-not (Test-Path $electron)) {
   Note "electron not found: $electron"
   Add-Type -AssemblyName PresentationFramework
-  [System.Windows.MessageBox]::Show("没有找到 Electron 运行环境。`n请先在项目目录执行 npm install。", "应声面试") | Out-Null
+  [System.Windows.MessageBox]::Show("没有找到 Electron 运行环境。`n请先在项目目录执行 npm install。", "Nailit 稳了") | Out-Null
   exit 1
 }
 

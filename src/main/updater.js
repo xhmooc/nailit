@@ -146,7 +146,7 @@ function targetFile(version) {
   const dir = path.join(app.getPath('temp'), 'echoq-update');
   fs.mkdirSync(dir, { recursive: true });
   const safeVersion = String(version || '').replace(/[^0-9A-Za-z._-]/g, '') || 'latest';
-  return path.join(dir, `应声面试-${safeVersion}-setup.exe`);
+  return path.join(dir, `Nailit-${safeVersion}-setup.exe`);
 }
 
 function verifyFile(file, sha256, size) {

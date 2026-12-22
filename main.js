@@ -469,7 +469,7 @@ function createFloatingWindow(settings, mode) {
     alwaysOnTop: true,
     fullscreenable: false,
     focusable: !lyrics,
-    title: '应声面试',
+    title: 'Nailit 稳了',
     ...(fs.existsSync(APP_ICON) ? { icon: APP_ICON } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -943,7 +943,7 @@ function createTray() {
   try {
     const image = nativeImage.createFromPath(iconPath);
     tray = new Tray(image.resize({ width: 16, height: 16 }));
-    tray.setToolTip('应声面试');
+    tray.setToolTip('Nailit 稳了');
     const showWindow = () => {
       const target = mini && !mini.isDestroyed() ? mini : win;
       if (!target || target.isDestroyed()) return;
@@ -1096,7 +1096,7 @@ handleIpc('auth:export', async () => {
   if (!result.ok) return result;
   const { canceled, filePath } = await dialog.showSaveDialog(win, {
     title: '导出账号数据',
-    defaultPath: `应声面试-账号数据-${new Date().toISOString().slice(0, 10)}.json`,
+    defaultPath: `Nailit-账号数据-${new Date().toISOString().slice(0, 10)}.json`,
     filters: [{ name: 'JSON', extensions: ['json'] }],
   });
   if (canceled || !filePath) return { ok: false, canceled: true };
@@ -1117,7 +1117,7 @@ handleIpc('session:export', async (event, text) => {
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
   const { canceled, filePath } = await dialog.showSaveDialog(win, {
     title: '导出面试会话',
-    defaultPath: `应声面试-会话记录-${stamp}.txt`,
+    defaultPath: `Nailit-会话记录-${stamp}.txt`,
     filters: [{ name: '文本文件', extensions: ['txt'] }],
   });
   if (canceled || !filePath) return { ok: false, canceled: true };
@@ -1133,7 +1133,7 @@ handleIpc('session:export', async (event, text) => {
 handleIpc('config:export', async () => {
   const { canceled, filePath } = await dialog.showSaveDialog(win, {
     title: '导出配置',
-    defaultPath: '应声面试-配置.json',
+    defaultPath: 'Nailit-配置.json',
     filters: [{ name: 'JSON', extensions: ['json'] }],
   });
   if (canceled || !filePath) return { ok: false, canceled: true };

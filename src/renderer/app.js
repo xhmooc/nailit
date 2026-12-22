@@ -3913,7 +3913,7 @@
       ? sessionLog[0].at
       : (questions.length ? questions[0].created : now.getTime());
     const lines = [
-      '应声面试 · 面试会话记录',
+      'Nailit 稳了 · 面试会话记录',
       '',
       `导出时间：${formatDateTime(now)}`,
       `会话开始：${formatDateTime(startedAt)}`,

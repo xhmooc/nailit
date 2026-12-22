@@ -1,18 +1,18 @@
 [简体中文](README.md) · [English](README.en.md)
 
 <p align="center">
-  <img src="build/icon.png" width="96" height="96" alt="EchoQ Interview" />
+  <img src="build/icon.png" width="96" height="96" alt="Nailit 稳了" />
 </p>
 
-<h1 align="center">应声面试 EchoQ </h1>
+<h1 align="center">Nailit 稳了</h1>
 
 <p align="center">
-  Interview Copilot / AI面试助手：Windows 桌面面试 / 笔试助手，听清面试官的问题，给出可以直接说出口的回答。<br />
-  An AI interview copilot for Windows — real-time transcription with answers you can say out loud.
+  Nailit 稳了 · 面试 · 笔试 AI 助手：Windows 桌面面试 / 笔试助手，听清面试官的问题，给出可以直接说出口的回答。<br />
+  Nailit — an AI interview and written-test assistant for Windows: real-time transcription with answers you can say out loud.
 </p>
 
 <p align="center">
-  <a href="https://github.com/xhmooc/echoq-interview/releases/latest"><img src="https://img.shields.io/github/v/release/xhmooc/echoq-interview?label=release" alt="Release" /></a>
+  <a href="https://github.com/xhmooc/nailit/releases/latest"><img src="https://img.shields.io/github/v/release/xhmooc/nailit?label=release" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6" alt="Windows" />
   <img src="https://img.shields.io/badge/license-MIT-22c993" alt="License" />
 </p>
@@ -22,7 +22,7 @@
 | ![面试演示](docs/ui/interview.gif) | ![笔试演示](docs/ui/written.gif) |
 
 <p align="center">
-  <img src="docs/promo/overview.gif" alt="应声面试宣传视频" width="640" />
+  <img src="docs/promo/overview.gif" alt="Nailit 稳了宣传视频" width="640" />
 </p>
 
 一个 Windows 桌面悬浮窗面试 / 笔试助手：实时听清面试官的问题，自动转成文字，并用大模型流式生成「可以直接说出口」的回答；笔试模式下框选题目截图，识别后生成答案。
@@ -47,18 +47,18 @@
 
 > 仅用于个人学习与技术面试准备，请在符合当地法律与面试方规定的前提下使用。
 
-## EchoQ 系列
+## EchoQ 出品
 
 EchoQ 目前有两款 Windows 桌面工具，分别独立维护：
 
-- **应声面试（EchoQ Interview）**：本仓库，面试与笔试助手 · [官网](https://job.echoq.cn/)
-- **应声运营（EchoQ Ops）**：面向小红书等内容平台的内容运营工作台 · [官网](https://ops.echoq.cn/)
+- **Nailit 稳了（Nailit）**：本仓库，面试 · 笔试 AI 助手 · [官网](https://job.echoq.cn/)
+- **PictoNote**：面向小红书等内容平台的图文运营工作台 · [官网](https://ops.echoq.cn/)
 
 两款产品的服务端（账号、计时计费、云端 ASR 与大模型中转、管理后台）均为闭源，不在公开仓库内。
 
 ## 下载
 
-- [GitHub Releases](https://github.com/xhmooc/echoq-interview/releases/latest)
+- [GitHub Releases](https://github.com/xhmooc/nailit/releases/latest)
 - [官网下载页](https://job.echoq.cn/#download)
 
 ## 文档分工
@@ -75,10 +75,10 @@ EchoQ 目前有两款 Windows 桌面工具，分别独立维护：
 
 ### 方式一：直接下载安装包（推荐）
 
-到 [GitHub Releases](https://github.com/xhmooc/echoq-interview/releases/latest) 下载（也可以在[官网下载页](https://job.echoq.cn/#download)下载）：
+到 [GitHub Releases](https://github.com/xhmooc/nailit/releases/latest) 下载（也可以在[官网下载页](https://job.echoq.cn/#download)下载）：
 
-- `yingsheng-<版本>-setup.exe`：安装版，带桌面快捷方式
-- `yingsheng-<版本>-portable.exe`：免安装，双击即用
+- `Nailit-<版本>-setup.exe`：安装版，带桌面快捷方式
+- `Nailit-<版本>-portable.exe`：免安装，双击即用
 
 首次启动会弹出初始化引导，按四步走（也可以先登录官方账号，邮箱或手机号均可）：
 

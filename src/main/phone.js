@@ -108,7 +108,7 @@ function pageHtml() {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-<title>应声面试 · 笔试副屏</title>
+<title>Nailit 稳了 · 笔试副屏</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -157,7 +157,7 @@ function pageHtml() {
 <body>
   <div class="head">
     <span class="dot" id="dot"></span>
-    <span class="title">应声面试 · 笔试副屏</span>
+    <span class="title">Nailit 稳了 · 笔试副屏</span>
     <span class="status" id="status">连接中</span>
   </div>
   <div class="card">

@@ -2,7 +2,7 @@
   "name": "interview-copilot-pro",
   "version": "0.3.9",
   "private": true,
-  "description": "应声面试（EchoQ Interview）：实时听清面试官的问题，给出可以直接说出口的回答",
+  "description": "Nailit 稳了：面试 · 笔试 AI 助手，实时听清面试官的问题，给出可以直接说出口的回答",
   "main": "main.js",
   "author": "EchoQ",
   "license": "MIT",
@@ -28,7 +28,7 @@
   },
   "build": {
     "appId": "com.interviewcopilot.pro",
-    "productName": "应声面试",
+    "productName": "Nailit",
     "asar": true,
     "asarUnpack": [
       "node_modules/onnxruntime-node/**"
@@ -89,11 +89,11 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "应声面试",
-      "artifactName": "应声面试 Pro-${version}-setup.${ext}"
+      "shortcutName": "Nailit 稳了",
+      "artifactName": "Nailit-${version}-setup.${ext}"
     },
     "portable": {
-      "artifactName": "应声面试 Pro-${version}-portable.${ext}"
+      "artifactName": "Nailit-${version}-portable.${ext}"
     }
   },
   "dependencies": {

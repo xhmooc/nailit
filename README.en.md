@@ -1,17 +1,17 @@
 [简体中文](README.md) · [English](README.en.md)
 
 <p align="center">
-  <img src="build/icon.png" width="96" height="96" alt="EchoQ Interview" />
+  <img src="build/icon.png" width="96" height="96" alt="Nailit 稳了" />
 </p>
 
-<h1 align="center">EchoQ Interview · Interview Copilot</h1>
+<h1 align="center">Nailit 稳了</h1>
 
 <p align="center">
-  Interview Copilot / AI interview assistant: a Windows desktop interview and written-test assistant that hears the interviewer's question and gives you an answer you can say out loud.
+  Nailit 稳了 · AI interview and written-test assistant: a Windows desktop assistant that hears the interviewer's question and gives you an answer you can say out loud.
 </p>
 
 <p align="center">
-  <a href="https://github.com/xhmooc/echoq-interview/releases/latest"><img src="https://img.shields.io/github/v/release/xhmooc/echoq-interview?label=release" alt="Release" /></a>
+  <a href="https://github.com/xhmooc/nailit/releases/latest"><img src="https://img.shields.io/github/v/release/xhmooc/nailit?label=release" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6" alt="Windows" />
   <img src="https://img.shields.io/badge/license-MIT-22c993" alt="License" />
 </p>
@@ -21,7 +21,7 @@
 | ![Interview demo](docs/ui/interview.gif) | ![Written-test demo](docs/ui/written.gif) |
 
 <p align="center">
-  <img src="docs/promo/overview.gif" alt="EchoQ Interview promo" width="640" />
+  <img src="docs/promo/overview.gif" alt="Nailit 稳了 promo" width="640" />
 </p>
 
 A floating-window Windows assistant for interviews and written tests: it listens to the interviewer in real time, transcribes the speech, and streams a large-model answer written the way you would say it. In written-test mode, select a question on screen and get an answer after OCR.
@@ -46,18 +46,18 @@ A floating-window Windows assistant for interviews and written tests: it listens
 
 > Intended for personal study and technical interview preparation. Follow local laws and the interviewing organization's rules.
 
-## The EchoQ family
+## EchoQ products
 
 EchoQ currently has two Windows desktop tools, maintained independently:
 
-- **EchoQ Interview (应声面试)**: this repository, an interview and written-test assistant · [Website](https://job.echoq.cn/)
-- **EchoQ Ops (应声运营)**: a content operations workspace for Xiaohongshu and other platforms · [Website](https://ops.echoq.cn/)
+- **Nailit 稳了 (Nailit)**: this repository, an AI interview and written-test assistant · [Website](https://job.echoq.cn/)
+- **PictoNote**: a graphic-and-text content operations workspace for Xiaohongshu and other platforms · [Website](https://ops.echoq.cn/)
 
 The server side of both products (accounts, timing and billing, cloud ASR and LLM relay, admin console) is closed source and not part of the public repository.
 
 ## Download
 
-- [GitHub Releases](https://github.com/xhmooc/echoq-interview/releases/latest)
+- [GitHub Releases](https://github.com/xhmooc/nailit/releases/latest)
 - [Official download page](https://job.echoq.cn/#download)
 
 ## Documentation
@@ -75,10 +75,10 @@ Each fact is maintained in one place only; other documents link to it:
 
 ### Option 1: download the installer (recommended)
 
-Download from [GitHub Releases](https://github.com/xhmooc/echoq-interview/releases/latest) (or from the [official download page](https://job.echoq.cn/#download)):
+Download from [GitHub Releases](https://github.com/xhmooc/nailit/releases/latest) (or from the [official download page](https://job.echoq.cn/#download)):
 
-- `yingsheng-<version>-setup.exe`: installer with a desktop shortcut
-- `yingsheng-<version>-portable.exe`: portable build, double-click to run
+- `Nailit-<version>-setup.exe`: installer with a desktop shortcut
+- `Nailit-<version>-portable.exe`: portable build, double-click to run
 
 On first launch a setup wizard walks you through four steps (you can also sign in with an official account first, using either email or phone):
 
