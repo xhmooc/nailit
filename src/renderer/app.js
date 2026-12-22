@@ -4463,6 +4463,8 @@
     renderRail();
     updateRedoButton();
     syncAnswerTarget();
+    const overlayBtn = $('btnWrittenOverlay');
+    if (overlayBtn) overlayBtn.textContent = '显示悬浮窗';
   }
 
   /* 切换模式：先把面试收音和计时收干净，再换界面；笔试的计时在首次使用时长按会话延续。 */
@@ -5029,6 +5031,16 @@
     $('btnWrittenEditCancel').addEventListener('click', cancelWrittenEdit);
     $('btnWrittenEditSave').addEventListener('click', saveWrittenEdit);
     $('btnWrittenCopy').addEventListener('click', copyWrittenAnswer);
+    if ($('btnWrittenOverlay')) {
+      $('btnWrittenOverlay').addEventListener('click', async () => {
+        const result = await api.writtenToggleAnswer();
+        if (!result || !result.ok) {
+          toast((result && result.error) || '还没有答案', true);
+          return;
+        }
+        $('btnWrittenOverlay').textContent = result.visible ? '隐藏悬浮窗' : '显示悬浮窗';
+      });
+    }
     $('btnWrittenRetry').addEventListener('click', () => {
       if (writtenActive) runWrittenSolve(writtenActive.text);
     });
@@ -5679,6 +5691,7 @@
       $('writtenCustomKey').value = cfg.written.custom_api_key || '';
       $('writtenCustomModel').value = cfg.written.custom_model || '';
       $('writtenAnswerTarget').value = cfg.written.answer_target || 'both';
+      if ($('writtenAnswerAutoShow')) $('writtenAnswerAutoShow').checked = cfg.written.answer_auto_show === true;
     }
     refreshWrittenEngineStatus();
     renderPhonePanel();
@@ -5795,6 +5808,7 @@
         custom_api_key: $('writtenCustomKey').value.trim(),
         custom_model: $('writtenCustomModel').value.trim(),
         answer_target: $('writtenAnswerTarget').value || 'both',
+        answer_auto_show: $('writtenAnswerAutoShow') ? $('writtenAnswerAutoShow').checked : false,
       },
     };
     const previousMode = cfg.llm.mode;

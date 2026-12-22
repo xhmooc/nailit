@@ -65,6 +65,7 @@ let captureWin = null;
 let answerWin = null;
 let busy = false;
 let lastPayload = null;
+let pendingReveal = false;
 let answerResize = null;
 let answerSaveTimer = null;
 let externalSeq = 0;
@@ -748,9 +749,6 @@ function ensureAnswerWindow() {
   answerWin.setAlwaysOnTop(true, 'screen-saver');
   answerWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   answerWin.loadFile(path.join(__dirname, '../renderer/answer.html'));
-  answerWin.once('ready-to-show', () => {
-    if (answerWin && !answerWin.isDestroyed()) answerWin.showInactive();
-  });
   answerWin.on('moved', scheduleSaveAnswerBounds);
   answerWin.on('resized', scheduleSaveAnswerBounds);
   answerWin.on('closed', () => {
@@ -789,10 +787,28 @@ function hideAnswer() {
   if (answerWin && !answerWin.isDestroyed()) answerWin.hide();
 }
 
-function publish(payload) {
+function answerVisible() {
+  return Boolean(answerWin && !answerWin.isDestroyed() && answerWin.isVisible());
+}
+
+function autoShowAnswer() {
+  const written = config.load().written || {};
+  return written.answer_auto_show === true;
+}
+
+/* 默认只把答案留在主界面，不自动弹出悬浮窗；只有用户主动点开/从答案窗发起截图，
+ * 或在设置里打开「自动弹出」时才显示。 */
+function publish(payload, options = {}) {
   const target = (config.load().written && config.load().written.answer_target) || 'both';
   if (target !== 'pc') phone.push({ text: payload.text, answer: payload.answer });
-  showAnswer(payload);
+  lastPayload = payload;
+  const visible = answerVisible();
+  if (target === 'phone') {
+    if (visible) showAnswer(payload, true);
+    return;
+  }
+  const reveal = Boolean(options.reveal) || autoShowAnswer() || visible;
+  if (reveal) showAnswer(payload, true);
 }
 
 async function captureAndSolve(source = 'main') {
@@ -800,7 +816,7 @@ async function captureAndSolve(source = 'main') {
   busy = true;
   /* 兜底预热：正常在切到笔试模式时已经起流，这里只处理启动失败/换屏的情况。 */
   recorder.warm(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
-  const answerWasVisible = Boolean(answerWin && !answerWin.isDestroyed() && answerWin.isVisible());
+  const answerWasVisible = answerVisible();
   notify({ stage: 'capturing', source });
   try {
     /* 答案窗留到冻结层亮出来的那一刻再藏（见 captureRegion 的 reveal）：
@@ -824,15 +840,18 @@ async function captureAndSolve(source = 'main') {
     };
     if (Array.isArray(payload.items) && payload.items.length > 1) {
       /* 多题：答案由逐题作答陆续推过来，这里不推空答案覆盖掉上一题。 */
+      pendingReveal = answerWasVisible;
       notify({ stage: 'solving', source });
       return { ok: true, ...payload };
     }
-    publish(payload);
+    pendingReveal = false;
+    publish(payload, { reveal: answerWasVisible });
     /* 从答案悬浮窗点「截下一题」时，用户本来就看着这个窗口，答案出来后强制回到 PC。 */
     if (source === 'answer' && answerWasVisible) showAnswer(payload, true);
     notify({ stage: 'done', source, ...payload });
     return { ok: true, ...payload };
   } catch (err) {
+    pendingReveal = false;
     if (answerWasVisible) showAnswer(lastPayload, true);
     notify({ stage: 'error', source, error: err.message });
     return { ok: false, error: err.message };
@@ -847,16 +866,19 @@ function requestExternalCapture(source = 'answer') {
   const win = getMainWindow();
   if (!win || win.isDestroyed()) return Promise.resolve({ ok: false, error: '主窗口不可用' });
   const id = ++externalSeq;
-  const wasVisible = Boolean(answerWin && !answerWin.isDestroyed() && answerWin.isVisible());
+  const wasVisible = answerVisible();
+  if (wasVisible) pendingReveal = true;
   /* 不在这里提前藏答案窗：冻结层亮出时再藏，画面才是连续的。 */
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       externalWaiters.delete(id);
+      pendingReveal = false;
       if (wasVisible && lastPayload) showAnswer(lastPayload, true);
       resolve({ ok: false, error: '截图超时' });
     }, 130000);
     externalWaiters.set(id, (result) => {
       clearTimeout(timer);
+      pendingReveal = false;
       if (!result || !result.ok) {
         if (wasVisible && lastPayload) showAnswer(lastPayload, true);
       } else if (source === 'answer' && wasVisible && lastPayload) {
@@ -892,10 +914,13 @@ async function solve(text) {
       image: '',
       at: Date.now(),
     };
-    publish(payload);
+    const reveal = pendingReveal;
+    pendingReveal = false;
+    publish(payload, { reveal });
     notify({ stage: 'done', ...payload });
     return { ok: true, ...payload };
   } catch (err) {
+    pendingReveal = false;
     notify({ stage: 'error', error: err.message });
     return { ok: false, error: err.message };
   } finally {

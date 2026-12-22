@@ -75,6 +75,7 @@ const DEFAULTS = {
     custom_api_key: '',
     custom_model: '',
     answer_target: 'both', // pc | phone | both；答案显示位置
+    answer_auto_show: false, // 截图后是否自动弹出答案悬浮窗；默认关闭，需要时手动点开
   },
   hotkeys: {
     mini: 'Control+Alt+O', // 打开歌词悬浮窗 / 回主窗

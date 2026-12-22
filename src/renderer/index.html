@@ -212,6 +212,7 @@
             <div class="written-answer answer-render" id="writtenAnswer"></div>
             <div class="written-actions">
               <button class="mini" id="btnWrittenCopy" type="button">复制</button>
+              <button class="mini" id="btnWrittenOverlay" type="button" title="显示 / 隐藏答案悬浮窗">显示悬浮窗</button>
               <button class="mini" id="btnWrittenRetry" type="button">重新回答</button>
               <button class="mini" id="btnWrittenPush" type="button">推送到手机</button>
             </div>
@@ -727,6 +728,8 @@
               <option value="phone">只推到手机</option>
             </select>
           </label>
+          <label class="check"><input id="writtenAnswerAutoShow" type="checkbox" /> 截图后自动弹出答案悬浮窗</label>
+          <div class="card-sub">默认关闭：答案先显示在主界面，需要时点答案卡上的「显示悬浮窗」或按快捷键打开。</div>
         </div>
 
         <div class="card">
