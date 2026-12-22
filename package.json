@@ -1,6 +1,6 @@
 {
   "name": "interview-copilot-pro",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "private": true,
   "description": "Nailit 稳了：面试 · 笔试 AI 助手，实时听清面试官的问题，给出可以直接说出口的回答",
   "main": "main.js",
